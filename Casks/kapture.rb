@@ -9,8 +9,8 @@
 #   brew install --cask kapture
 
 cask "kapture" do
-  version "0.5.3"
-  sha256 "753b2adab4096758a6e510a3df3db015bdf3eafbc530b9134ece3ed3be2ae4fa"
+  version "0.6.0"
+  sha256 "1dad882de003a239f485a5eddae09427efb65509c554539d105a7d548a786d4a"
 
   url "https://github.com/conduktor/kapture/releases/download/v#{version}/Kapture_#{version}_aarch64.dmg",
       verified: "github.com/conduktor/kapture/"
