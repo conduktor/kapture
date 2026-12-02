@@ -14,7 +14,7 @@
     <maven.compiler.release>17</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <kafka.version>3.8.1</kafka.version>
-    <slf4j.version>2.0.13</slf4j.version>
+    <slf4j.version>2.0.20</slf4j.version>
   </properties>
 
   <dependencies>
@@ -35,7 +35,7 @@
     <plugins>
       <plugin>
         <artifactId>maven-compiler-plugin</artifactId>
-        <version>3.13.0</version>
+        <version>3.16.0</version>
         <configuration>
           <release>17</release>
         </configuration>
@@ -46,7 +46,7 @@
            later attach via -javaagent, so a fat jar is convenient. -->
       <plugin>
         <artifactId>maven-shade-plugin</artifactId>
-        <version>3.6.0</version>
+        <version>3.6.2</version>
         <executions>
           <execution>
             <phase>package</phase>
