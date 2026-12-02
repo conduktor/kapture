@@ -16,6 +16,12 @@ updates:
       interval: weekly
     commit-message:
       prefix: "deps(js)"
+    ignore:
+      # @types/node has to describe the Node.js major the workflows run
+      # (node-version in ci.yml and release.yml). Bump its major by hand,
+      # together with node-version.
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
     groups:
       tauri:
         patterns:
