@@ -99,16 +99,15 @@ jobs:
       - name: Install Node + pnpm
         uses: pnpm/action-setup@v6
         with:
-          version: 9.15.9
           run_install: false
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 22
           cache: pnpm
 
       - name: Set up JDK 25 LTS for the JVM tap agent
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "25"
@@ -291,16 +290,15 @@ jobs:
       - name: Install Node + pnpm
         uses: pnpm/action-setup@v6
         with:
-          version: 9.15.9
           run_install: false
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 22
           cache: pnpm
 
       - name: Set up JDK 25 LTS for the JVM tap agent
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "25"
@@ -428,12 +426,11 @@ jobs:
       - name: Install Node + pnpm
         uses: pnpm/action-setup@v6
         with:
-          version: 9.15.9
           run_install: false
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 22
           cache: pnpm
 
       - uses: dtolnay/rust-toolchain@1.95.0
@@ -624,9 +621,9 @@ jobs:
     needs: [prep, build-windows, finalize]
     runs-on: windows-latest
     timeout-minutes: 10
-    # Skipped automatically when WINGET_TOKEN is unset (e.g. before the PAT
-    # is provisioned). Once the secret exists, every tag triggers a PR
-    # against microsoft/winget-pkgs.
+    # Skipped unless the repository variable WINGET_ENABLED is 'true'; the
+    # WINGET_TOKEN secret is not checked here, so provision it first. When
+    # enabled, every tag opens a PR against microsoft/winget-pkgs.
     if: ${{ vars.WINGET_ENABLED == 'true' }}
     steps:
       - uses: vedantmgoyal9/winget-releaser@main

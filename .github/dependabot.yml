@@ -6,6 +6,10 @@ updates:
       interval: weekly
     commit-message:
       prefix: "ci(deps)"
+    ignore:
+      # The "versions" of this action are pre-created branches (up to
+      # 1.120.0), not Rust releases. Bump the toolchain pin by hand.
+      - dependency-name: "dtolnay/rust-toolchain"
   - package-ecosystem: npm
     directory: /
     schedule:
@@ -21,6 +25,12 @@ updates:
           - "eslint*"
           - "@eslint/*"
           - "typescript-eslint"
+      js-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
   - package-ecosystem: cargo
     directory: /src-tauri
     schedule:
@@ -31,3 +41,29 @@ updates:
       tauri:
         patterns:
           - "tauri*"
+      rs-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+  - package-ecosystem: maven
+    directories:
+      - /agents/jvm-tap
+      - /demos/client-antipatterns
+      - /src-tauri/tests/fixtures/jvm-test-client
+      - /tools/perf/jvm-producer
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "deps(jvm)"
+    groups:
+      kafka:
+        patterns:
+          - "org.apache.kafka:*"
+      jvm-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
