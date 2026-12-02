@@ -5,7 +5,7 @@ import type { FilterTarget } from "./FilterMenu";
 import { FilterableField } from "./FilterableField";
 import { formatBytes } from "../lib/formatBytes";
 import { formatLocalTime } from "../lib/formatTimestamp";
-import { useAutoFollow } from "../lib/useAutoFollow";
+import { useAutoFollow, type ListViewMemory } from "../lib/useAutoFollow";
 import { useFreshRows } from "../lib/useFreshRows";
 
 type OpenFilterMenu = (
@@ -24,6 +24,9 @@ interface Props {
    *  visible so the popover-anchor stays obvious when the cursor
    *  drifts off the row. `null` when no popover is open. */
   activeMenuKey: string | null;
+  /** Scroll position and follow latch, kept by the parent because this
+   *  list is unmounted while another tab is shown. */
+  viewMemory: ListViewMemory;
 }
 
 interface RowProps {
@@ -45,6 +48,7 @@ export function MessageList({
   onSelect,
   onOpenFilterMenu,
   activeMenuKey,
+  viewMemory,
 }: Props): JSX.Element {
   // Click-to-select must keep keyboard focus on the section (see
   // ProtoList for the rationale): under heavy traffic react-window
@@ -54,12 +58,33 @@ export function MessageList({
   const focusSection = useCallback((): void => {
     sectionRef.current?.focus({ preventScroll: true });
   }, []);
+  // react-window manages its own scrolling container. Driving body
+  // scrollTop directly (an earlier attempt) didn't work because the
+  // virtualisation host element is INSIDE .msglist__body and has its
+  // own overflow. The library's imperative `scrollToRow` is the right
+  // hook — `align: "auto"` is a no-op when the row is already in view.
+  const listRef = useRef<ListImperativeAPI | null>(null);
+  const indexOfMessage = useCallback(
+    (id: string): number => messages.findIndex((m) => m.id === id),
+    [messages],
+  );
+  const {
+    listProps: autoFollowListProps,
+    armUserInput,
+    markOwnSelection,
+  } = useAutoFollow(messages, listRef, {
+    memory: viewMemory,
+    rowHeight: ROW_HEIGHT,
+    selectedId,
+    indexOf: indexOfMessage,
+  });
   const onSelectRow = useCallback(
     (id: string): void => {
+      markOwnSelection(id);
       onSelect(id);
       focusSection();
     },
-    [onSelect, focusSection],
+    [onSelect, focusSection, markOwnSelection],
   );
   const freshIds = useFreshRows(messages, messageId);
   const rowProps = useMemo<RowProps>(
@@ -73,14 +98,6 @@ export function MessageList({
     }),
     [messages, selectedId, onSelectRow, onOpenFilterMenu, freshIds, activeMenuKey],
   );
-  // react-window manages its own scrolling container. Driving body
-  // scrollTop directly (an earlier attempt) didn't work because the
-  // virtualisation host element is INSIDE .msglist__body and has its
-  // own overflow. The library's imperative `scrollToRow` is the right
-  // hook — `align: "auto"` is a no-op when the row is already in view.
-  const listRef = useRef<ListImperativeAPI | null>(null);
-  const { listProps: autoFollowListProps, armUserInput } = useAutoFollow(messages, listRef);
-
   const onKeyDown = useCallback(
     (event: KeyboardEvent<HTMLElement>) => {
       armUserInput();
@@ -103,10 +120,11 @@ export function MessageList({
       if (!nextMessage) {
         return;
       }
+      markOwnSelection(nextMessage.id);
       onSelect(nextMessage.id);
       listRef.current?.scrollToRow({ index: next, align: "auto" });
     },
-    [messages, selectedId, onSelect, armUserInput],
+    [messages, selectedId, onSelect, armUserInput, markOwnSelection],
   );
 
   return (
@@ -227,6 +245,16 @@ function MessageRow({
       )}
       {message.key === null ? (
         <span className="msglist__col msglist__col--key">—</span>
+      ) : message.keyTruncated ? (
+        // The row holds a preview of the key, not the key: no equality
+        // built from it can match. The detail pane has the full key and
+        // offers the filter there.
+        <span
+          className="msglist__col msglist__col--key"
+          title="Key preview (truncated) — select the row to filter on the full key"
+        >
+          {message.key}
+        </span>
       ) : (
         filterableCell(
           "msglist__col--key",

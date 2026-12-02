@@ -10,51 +10,12 @@
    * ring on the whole section is noisy: row selection is already
    * conveyed by `.msglist__row.is-selected`'s bg. Drop the outline. */
   outline: none;
-  /* Enable container-query-driven progressive column hiding. The
-   * Protocol tab can be made very narrow via the horizontal splitter;
-   * we hide RTT → size → v → ts → conn/corr in priority order so the
-   * API and direction columns stay visible. */
+  /* Enable container-query-driven progressive column hiding. Either
+   * list can be made very narrow via the horizontal splitter; each
+   * drops its least useful columns first. The rules sit next to each
+   * list's grid template (below for Messages, proto-list.css for
+   * Protocol). */
   container-type: inline-size;
-}
-/* Progressive disclosure for the Protocol tab grid. Order of removal
- * (least useful first when space is tight): rtt, size, ts, v. We
- * always keep dir + api + conn + corr visible because those are how
- * users find what they're looking for. */
-section.msglist[aria-label="Protocol frames"] {
-  /* Tighten gap to claw back room before we start hiding. */
-}
-@container (max-width: 720px) {
-  section.msglist[aria-label="Protocol frames"] .proto__col--rtt {
-    display: none;
-  }
-  section.msglist[aria-label="Protocol frames"] .msglist__row,
-  section.msglist[aria-label="Protocol frames"] .msglist__head {
-    grid-template-columns:
-      20px 180px minmax(180px, 1fr) minmax(0, 70px)
-      minmax(0, 80px);
-  }
-}
-@container (max-width: 620px) {
-  section.msglist[aria-label="Protocol frames"] .proto__col--size {
-    display: none;
-  }
-  section.msglist[aria-label="Protocol frames"] .msglist__row,
-  section.msglist[aria-label="Protocol frames"] .msglist__head {
-    grid-template-columns:
-      20px 180px minmax(180px, 1fr)
-      minmax(0, 80px);
-  }
-}
-@container (max-width: 500px) {
-  section.msglist[aria-label="Protocol frames"] .proto__col--ts {
-    display: none;
-  }
-  section.msglist[aria-label="Protocol frames"] .msglist__row,
-  section.msglist[aria-label="Protocol frames"] .msglist__head {
-    grid-template-columns:
-      20px minmax(140px, 1fr)
-      minmax(0, 80px);
-  }
 }
 .msglist__virtual {
   height: 100% !important;
@@ -63,10 +24,51 @@ section.msglist[aria-label="Protocol frames"] {
 .msglist__head,
 .msglist__row {
   display: grid;
-  grid-template-columns: 110px 1fr 140px 100px 80px;
+  /* ts | topic | par·off | key | size.
+   * ts is fixed: HH:MM:SS.µs is 15 glyphs and must never be cut. The
+   * widest face in `--mono` is SF Mono (WebKit's `ui-monospace`), 7.42 px
+   * a glyph at 12 px, so 111.3 px; 116 px leaves half a glyph of slack.
+   * The topic keeps a floor (13 glyphs + the 20 px funnel gutter of a
+   * filterable cell) and takes all the slack. The three trailing widths
+   * are caps, not fixed sizes: `minmax(0, …)` makes them give way first.
+   * As fixed sizes the tracks needed 502 px with gaps and padding, which
+   * left the topic 8 px in the default 510 px pane (1280 px window,
+   * 0.4 split). */
+  grid-template-columns:
+    116px minmax(120px, 1fr) minmax(0, 140px)
+    minmax(0, 100px) minmax(0, 80px);
   align-items: center;
   gap: 12px;
   padding: 0 12px;
   font-family: var(--mono);
   font-size: 12px;
+}
+/* Progressive disclosure for the Messages grid, same mechanism as the
+ * Protocol tab. The trailing columns split what is left after ts and the
+ * topic floor in equal shares. Under 96 px (10 glyphs + the funnel
+ * gutter) par·off and key show little more than an ellipsis, so drop a
+ * column instead, least useful first: size, then key. The thresholds are
+ * that arithmetic, gaps and padding included:
+ *   5 columns: 116 + 120 + 48 + 24 = 308, + size at its 80 px cap
+ *              + 2 × 96 = 580
+ *   4 columns: 116 + 120 + 36 + 24 = 296, + 2 × 96 = 488 */
+@container (max-width: 580px) {
+  section.msglist[aria-label="Captured messages"] .msglist__col--size {
+    display: none;
+  }
+  section.msglist[aria-label="Captured messages"] .msglist__row,
+  section.msglist[aria-label="Captured messages"] .msglist__head {
+    grid-template-columns:
+      116px minmax(120px, 1fr) minmax(0, 140px)
+      minmax(0, 100px);
+  }
+}
+@container (max-width: 488px) {
+  section.msglist[aria-label="Captured messages"] .msglist__col--key {
+    display: none;
+  }
+  section.msglist[aria-label="Captured messages"] .msglist__row,
+  section.msglist[aria-label="Captured messages"] .msglist__head {
+    grid-template-columns: 116px minmax(120px, 1fr) minmax(0, 140px);
+  }
 }

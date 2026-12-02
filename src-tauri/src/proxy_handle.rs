@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::StreamExt;
+use kafka_protocol::messages::ApiKey;
 use parking_lot::Mutex;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -27,14 +28,15 @@ use tracing::{info, warn};
 use crate::correlator::ProtoCorrelator;
 use crate::message::CapturedMessage;
 use crate::proxy::{
-    build_proto_event, framed_kafka, next_connection_id, run_pump_with_rewrite, BrokerMap,
-    ConnectionId, CorrelationMap, ProxyConfig, ProxyDirection,
+    build_proto_event, framed_kafka, next_connection_id, peek_request_header,
+    run_pump_with_rewrite, BrokerMap, ConnectionId, CorrelationMap, ProxyConfig, ProxyDirection,
 };
 use crate::proxy_broker_map::BrokerListener;
 use crate::proxy_provisioner::BrokerProvisioner;
+use crate::proxy_records::extract_produce_request_bytes;
 use crate::proxy_topic_ids::TopicIdMap;
 use crate::proxy_upstream::{
-    open_upstream, resolve_server_name, UpstreamSaslConfig, UpstreamTlsConfig,
+    open_upstream, resolve_server_name, write_kafka_frame, UpstreamSaslConfig, UpstreamTlsConfig,
 };
 
 /// Sink for `CapturedMessage` instances extracted from Produce
@@ -334,6 +336,36 @@ fn spawn_accept_loop(
     })
 }
 
+/// What a client may send while its upstream is unreachable and still
+/// have delivered once it answers. The backlog is written before the
+/// pump starts reading the upstream, so it must stay small enough for
+/// socket buffers to take it without the broker reading.
+const MAX_HELD_FRAMES: usize = 16;
+const MAX_HELD_BYTES: usize = 64 * 1024;
+
+/// Pause between two upstream attempts while a client waits. A client
+/// that has sent its request sends nothing more, so the retries cannot
+/// wait for its next frame. Half a second recovers well inside a client's
+/// request timeout without hammering a port that refuses connections.
+const UPSTREAM_RETRY_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Records `frame` carries if it is a Produce request, 0 otherwise.
+fn produce_records_in(frame: &bytes::Bytes) -> usize {
+    let Some(header) = peek_request_header(frame).filter(|h| h.api_key == ApiKey::Produce as i16)
+    else {
+        return 0;
+    };
+    extract_produce_request_bytes(header.api_version, frame.clone(), &TopicIdMap::new()).map_or(
+        0,
+        |request| {
+            request
+                .records
+                .len()
+                .saturating_add(request.unreadable_records)
+        },
+    )
+}
+
 /// Connect-loop run **before** entering the main pump.
 ///
 /// Tries `open_upstream` with a per-attempt 1.5 s ceiling — fast-fails
@@ -341,10 +373,22 @@ fn spawn_accept_loop(
 /// While upstream is unreachable, frames the client sends are decoded
 /// and pushed to the correlator with `frame_error` set, so the user
 /// sees the client's request burst (and retry pattern) in the
-/// Protocol tab even though Kapture has nothing to forward to.
+/// Protocol tab even though Kapture has nothing to forward to yet.
 ///
-/// Returns `Some(stream)` once upstream is up, or `None` if the client
-/// disconnected before that ever happened.
+/// The upstream is tried again when the client sends a frame and every
+/// `UPSTREAM_RETRY_INTERVAL`, for as long as the client stays connected.
+///
+/// Those frames left the client's socket, and the client waits for
+/// their responses. They are held and, once upstream is up, written to
+/// it in order before the stream is returned: the pump then finds their
+/// entries in `corr_map` and pairs the responses. A Produce delivered
+/// this way skips record extraction: its records are counted in
+/// `record_extraction_drops`. Past
+/// `MAX_HELD_FRAMES` / `MAX_HELD_BYTES` the stream could only resume
+/// with a hole, so the client is disconnected instead.
+///
+/// Returns `Some(stream)` once upstream is up and the held frames are
+/// written, or `None` if the client is gone or has to be disconnected.
 #[allow(clippy::too_many_arguments)]
 async fn drain_until_upstream(
     host: &str,
@@ -360,6 +404,8 @@ async fn drain_until_upstream(
     correlator: &Arc<ProtoCorrelator>,
     corr_map: &Arc<CorrelationMap>,
 ) -> Option<crate::proxy_upstream::UpstreamStream> {
+    let mut held: Vec<bytes::Bytes> = Vec::new();
+    let mut held_bytes = 0usize;
     loop {
         let attempt = timeout(
             Duration::from_millis(1500),
@@ -367,13 +413,34 @@ async fn drain_until_upstream(
         )
         .await;
         let connect_err = match attempt {
-            Ok(Ok(stream)) => return Some(stream),
+            Ok(Ok(mut stream)) => {
+                for frame in &held {
+                    if let Err(err) = write_kafka_frame(&mut stream, frame).await {
+                        warn!(
+                            conn = conn_id.0,
+                            error = %err,
+                            "upstream closed while delivering frames held during the outage"
+                        );
+                        return None;
+                    }
+                    // Written here, the frame never goes through the
+                    // pump, where records are extracted: a Produce is
+                    // delivered but its records do not reach Messages.
+                    correlator.record_extraction_drop(produce_records_in(frame));
+                }
+                return Some(stream);
+            }
             Ok(Err(err)) => err.to_string(),
             Err(_) => format!("upstream connect timed out after 1500ms ({host}:{port})"),
         };
-        // Block on the next client frame. If the client gives up
-        // (TCP close / read error), exit — no more frames to surface.
-        let frame_bytes = match client_framed.next().await {
+        // Wait for the next client frame or for the retry pause,
+        // whichever comes first. If the client gives up (TCP close /
+        // read error), exit — no more frames to surface.
+        let frame = tokio::select! {
+            frame = client_framed.next() => frame,
+            () = tokio::time::sleep(UPSTREAM_RETRY_INTERVAL) => continue,
+        };
+        let frame_bytes = match frame {
             Some(Ok(bytes)) => bytes.freeze(),
             Some(Err(err)) => {
                 warn!(
@@ -403,6 +470,17 @@ async fn drain_until_upstream(
                     "build_proto_event failed while upstream unreachable"
                 );
             }
+        }
+        held_bytes = held_bytes.saturating_add(frame_bytes.len());
+        held.push(frame_bytes);
+        if held.len() > MAX_HELD_FRAMES || held_bytes > MAX_HELD_BYTES {
+            warn!(
+                conn = conn_id.0,
+                frames = held.len(),
+                bytes = held_bytes,
+                "upstream unreachable and too much to hold for it; closing client connection"
+            );
+            return None;
         }
         warn!(
             conn = conn_id.0,
@@ -443,9 +521,11 @@ impl ProxyHandle {
             bootstrap_upstream: config.upstream.clone(),
             upstream_tls: config.upstream_tls.clone(),
             upstream_sasl: config.upstream_sasl.clone(),
+            // One table for both: the rewriter fills it from whole
+            // Metadata responses, the correlator names topics with it.
+            topic_id_map: correlator.topic_names(),
             correlator,
             broker_map,
-            topic_id_map: Arc::new(TopicIdMap::new()),
             record_sink,
             provision_lock: TokioMutex::new(()),
             weak_self: Mutex::new(Weak::new()),
@@ -853,6 +933,569 @@ mod tests {
             "fake broker did not observe ApiVersions handshake → open_upstream was not used",
         );
 
+        handle.stop().await;
+    }
+
+    type SeenByBroker = Arc<parking_lot::Mutex<Vec<Vec<u8>>>>;
+    /// Request expected next (API, version) and the reply to its correlation id.
+    type HandshakeStep = (ApiKey, i16, fn(i32) -> Vec<u8>);
+
+    /// Fake broker for the outage tests. It drops its first `failures`
+    /// upstream connections, so the proxy's SASL handshake fails that
+    /// many times; on the next one it completes SASL/PLAIN, then answers
+    /// every request with its correlation id. Returns its address and
+    /// the requests that reached it after the handshake.
+    async fn flaky_sasl_broker(failures: usize) -> (SocketAddr, SeenByBroker) {
+        flaky_sasl_broker_signalling(failures, None).await
+    }
+
+    /// Same broker; `authenticated` fires once the handshake is done.
+    async fn flaky_sasl_broker_signalling(
+        failures: usize,
+        authenticated: Option<oneshot::Sender<()>>,
+    ) -> (SocketAddr, SeenByBroker) {
+        use crate::proxy_upstream::test_support::{
+            build_api_versions_response, build_sasl_authenticate_response,
+            build_sasl_handshake_response, decode_request_header, server_read_frame,
+            server_write_frame,
+        };
+
+        let broker = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = broker.local_addr().unwrap();
+        let seen: SeenByBroker = Arc::default();
+        let seen_by_task = Arc::clone(&seen);
+        tokio::spawn(async move {
+            for _ in 0..failures {
+                let (dropped, _) = broker.accept().await.unwrap();
+                drop(dropped);
+            }
+            let (mut sock, _) = broker.accept().await.unwrap();
+            let steps: [HandshakeStep; 3] = [
+                (ApiKey::ApiVersions, 0, build_api_versions_response),
+                (ApiKey::SaslHandshake, 1, |c| {
+                    build_sasl_handshake_response(c, 0)
+                }),
+                (ApiKey::SaslAuthenticate, 2, |c| {
+                    build_sasl_authenticate_response(c, 0)
+                }),
+            ];
+            for (api, version, reply) in steps {
+                let frame = server_read_frame(&mut sock).await.unwrap();
+                let (header, _) = decode_request_header(&frame, api, version);
+                server_write_frame(&mut sock, &reply(header.correlation_id))
+                    .await
+                    .unwrap();
+            }
+            if let Some(authenticated) = authenticated {
+                let _ = authenticated.send(());
+            }
+            while let Ok(frame) = server_read_frame(&mut sock).await {
+                let corr_id = frame[4..8].to_vec();
+                seen_by_task.lock().push(frame);
+                if server_write_frame(&mut sock, &corr_id).await.is_err() {
+                    break;
+                }
+            }
+        });
+        (addr, seen)
+    }
+
+    /// Proxy in front of `broker`, with upstream SASL/PLAIN so that an
+    /// upstream attempt can fail after the TCP connect.
+    async fn start_sasl_proxy(broker: SocketAddr, correlator: Arc<ProtoCorrelator>) -> ProxyHandle {
+        let no_op_sink: RecordSink = Arc::new(|_msg| {});
+        start_sasl_proxy_with_sink(broker, correlator, no_op_sink).await
+    }
+
+    async fn start_sasl_proxy_with_sink(
+        broker: SocketAddr,
+        correlator: Arc<ProtoCorrelator>,
+        sink: RecordSink,
+    ) -> ProxyHandle {
+        use crate::proxy::{UpstreamSaslConfig, UpstreamSaslMechanism};
+
+        let cfg = ProxyConfig::new(broker.to_string(), 0).with_sasl(UpstreamSaslConfig {
+            mechanism: UpstreamSaslMechanism::Plain,
+            username: "alice".to_owned(),
+            password: "s3cret".to_owned(),
+        });
+        ProxyHandle::start(cfg, correlator, sink).await.unwrap()
+    }
+
+    /// `ApiVersions` v3 request body: what a client sends first.
+    fn api_versions_request(corr_id: i32) -> Vec<u8> {
+        let mut request = Vec::new();
+        request.extend_from_slice(&18i16.to_be_bytes());
+        request.extend_from_slice(&3i16.to_be_bytes());
+        request.extend_from_slice(&corr_id.to_be_bytes());
+        request.extend_from_slice(&(-1i16).to_be_bytes());
+        request.extend_from_slice(&[0, 1, 1, 0]);
+        request
+    }
+
+    async fn write_frame(client: &mut tokio::net::TcpStream, body: &[u8]) {
+        let len = u32::try_from(body.len()).unwrap();
+        client.write_all(&len.to_be_bytes()).await.unwrap();
+        client.write_all(body).await.unwrap();
+    }
+
+    /// What a client gets next: a reply (its correlation id), a closed
+    /// connection, or nothing within 3 s.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Next {
+        Reply(i32),
+        Closed,
+        Silence,
+    }
+
+    async fn next_reply(
+        client: &mut tokio_util::codec::Framed<
+            tokio::net::TcpStream,
+            tokio_util::codec::LengthDelimitedCodec,
+        >,
+    ) -> Next {
+        match timeout(Duration::from_secs(3), client.next()).await {
+            Ok(Some(Ok(reply))) => {
+                Next::Reply(i32::from_be_bytes([reply[0], reply[1], reply[2], reply[3]]))
+            }
+            Ok(Some(Err(_)) | None) => Next::Closed,
+            Err(_) => Next::Silence,
+        }
+    }
+
+    /// Control for the outage tests: with a healthy upstream the first
+    /// request is answered.
+    #[tokio::test]
+    async fn first_request_is_answered_when_upstream_is_up() {
+        let (broker, seen) = flaky_sasl_broker(0).await;
+        let handle = start_sasl_proxy(broker, Arc::new(ProtoCorrelator::new())).await;
+        let mut client = tokio::net::TcpStream::connect(handle.local_addr())
+            .await
+            .unwrap();
+        write_frame(&mut client, &api_versions_request(42)).await;
+
+        assert_eq!(next_reply(&mut framed_kafka(client)).await, Next::Reply(42));
+        assert_eq!(seen.lock().len(), 1);
+        handle.stop().await;
+    }
+
+    /// The proxy reads one client frame each time an upstream attempt
+    /// fails, to show it in the Protocol tab. When the next attempt
+    /// succeeds, that frame is delivered to the broker and answered.
+    #[tokio::test]
+    async fn request_read_during_an_upstream_outage_is_forwarded_on_recovery() {
+        let (broker, seen) = flaky_sasl_broker(1).await;
+        let handle = start_sasl_proxy(broker, Arc::new(ProtoCorrelator::new())).await;
+        let request = api_versions_request(42);
+        let mut client = tokio::net::TcpStream::connect(handle.local_addr())
+            .await
+            .unwrap();
+        write_frame(&mut client, &request).await;
+
+        assert_eq!(next_reply(&mut framed_kafka(client)).await, Next::Reply(42));
+        assert_eq!(*seen.lock(), vec![request]);
+        handle.stop().await;
+    }
+
+    /// Frames read over several failed attempts reach the broker in the
+    /// order the client sent them, and the pump carries on from there.
+    #[tokio::test]
+    async fn requests_read_during_an_outage_are_forwarded_in_order_before_the_pump() {
+        let (broker, seen) = flaky_sasl_broker(3).await;
+        let handle = start_sasl_proxy(broker, Arc::new(ProtoCorrelator::new())).await;
+        let mut client = tokio::net::TcpStream::connect(handle.local_addr())
+            .await
+            .unwrap();
+        for corr_id in 1..=3 {
+            write_frame(&mut client, &api_versions_request(corr_id)).await;
+        }
+
+        let mut client = framed_kafka(client);
+        for corr_id in 1..=3 {
+            assert_eq!(next_reply(&mut client).await, Next::Reply(corr_id));
+        }
+        // Upstream is up: this one goes through the pump.
+        client
+            .send(bytes::Bytes::from(api_versions_request(4)))
+            .await
+            .unwrap();
+        assert_eq!(next_reply(&mut client).await, Next::Reply(4));
+        let expected: Vec<Vec<u8>> = (1..=4).map(api_versions_request).collect();
+        assert_eq!(*seen.lock(), expected);
+        handle.stop().await;
+    }
+
+    /// `frames` requests pipelined into a proxy whose upstream fails
+    /// `frames` times: one is read per failed attempt, so all of them are
+    /// held when the upstream finally answers. Returns what the client
+    /// gets back and what reached the broker.
+    async fn outage_backlog(frames: i32, padding: usize) -> (Vec<Next>, Vec<Vec<u8>>) {
+        let (broker, seen) = flaky_sasl_broker(usize::try_from(frames).unwrap()).await;
+        let handle = start_sasl_proxy(broker, Arc::new(ProtoCorrelator::new())).await;
+        let mut client = tokio::net::TcpStream::connect(handle.local_addr())
+            .await
+            .unwrap();
+        for corr_id in 1..=frames {
+            let mut request = api_versions_request(corr_id);
+            request.resize(request.len() + padding, 0);
+            write_frame(&mut client, &request).await;
+        }
+
+        let mut client = framed_kafka(client);
+        let mut outcome = Vec::new();
+        for _ in 1..=frames {
+            let next = next_reply(&mut client).await;
+            let done = next == Next::Closed;
+            outcome.push(next);
+            if done {
+                break;
+            }
+        }
+        let seen = seen.lock().clone();
+        handle.stop().await;
+        (outcome, seen)
+    }
+
+    /// Up to the frame bound, everything read during the outage is
+    /// delivered.
+    #[tokio::test]
+    async fn backlog_at_the_frame_bound_is_delivered() {
+        let frames = i32::try_from(MAX_HELD_FRAMES).unwrap();
+        let (outcome, seen) = outage_backlog(frames, 0).await;
+        let expected: Vec<Next> = (1..=frames).map(Next::Reply).collect();
+        assert_eq!(outcome, expected);
+        assert_eq!(seen.len(), MAX_HELD_FRAMES);
+    }
+
+    /// One frame more and the stream could only resume with a hole: the
+    /// client is disconnected and the broker sees none of it.
+    #[tokio::test]
+    async fn backlog_past_the_frame_bound_closes_the_client() {
+        let frames = i32::try_from(MAX_HELD_FRAMES).unwrap() + 1;
+        let (outcome, seen) = outage_backlog(frames, 0).await;
+        assert_eq!(outcome, vec![Next::Closed]);
+        assert!(seen.is_empty());
+    }
+
+    /// Same bound in bytes: a single frame of exactly `MAX_HELD_BYTES`
+    /// is delivered, one byte more closes the client.
+    #[tokio::test]
+    async fn backlog_byte_bound_delivers_up_to_the_limit_and_closes_past_it() {
+        let padding = MAX_HELD_BYTES - api_versions_request(1).len();
+        let (outcome, seen) = outage_backlog(1, padding).await;
+        assert_eq!(outcome, vec![Next::Reply(1)]);
+        assert_eq!(seen[0].len(), MAX_HELD_BYTES);
+
+        let (outcome, seen) = outage_backlog(1, padding + 1).await;
+        assert_eq!(outcome, vec![Next::Closed]);
+        assert!(seen.is_empty());
+    }
+
+    /// The replayed request keeps the row it got during the outage (with
+    /// its `frame_error`), is not shown a second time, and its response
+    /// pairs with it: same connection, same correlation id, API known.
+    #[tokio::test]
+    async fn replayed_request_is_shown_once_and_paired_with_its_response() {
+        let (broker, _seen) = flaky_sasl_broker(1).await;
+        let correlator = Arc::new(ProtoCorrelator::new());
+        let handle = start_sasl_proxy(broker, Arc::clone(&correlator)).await;
+        let mut client = tokio::net::TcpStream::connect(handle.local_addr())
+            .await
+            .unwrap();
+        write_frame(&mut client, &api_versions_request(42)).await;
+        assert_eq!(next_reply(&mut framed_kafka(client)).await, Next::Reply(42));
+
+        timeout(Duration::from_secs(2), async {
+            while correlator.summaries(10).len() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let rows = correlator.summaries(10);
+        assert_eq!(rows.len(), 2, "one request row, one response row: {rows:?}");
+        assert_eq!(rows[0].api_name, "ApiVersionsRequest");
+        assert!(rows[0].frame_error.is_some());
+        assert_eq!(rows[1].api_name, "ApiVersionsResponse");
+        assert_eq!(rows[1].frame_error, None);
+        assert_eq!(
+            (rows[1].connection_id, rows[1].corr_id),
+            (rows[0].connection_id, 42)
+        );
+        assert!(rows[1].rtt_ms > 0.0);
+        handle.stop().await;
+    }
+
+    /// What a real client does: one request, then it waits. The attempt
+    /// that follows its frame fails too, and the upstream only answers
+    /// after that. The request is still delivered and answered, without
+    /// the client sending anything more.
+    #[tokio::test]
+    async fn lone_request_is_delivered_when_upstream_returns_after_failed_attempts() {
+        let (broker, seen) = flaky_sasl_broker(2).await;
+        let handle = start_sasl_proxy(broker, Arc::new(ProtoCorrelator::new())).await;
+        let request = api_versions_request(42);
+        let mut client = tokio::net::TcpStream::connect(handle.local_addr())
+            .await
+            .unwrap();
+        write_frame(&mut client, &request).await;
+
+        assert_eq!(next_reply(&mut framed_kafka(client)).await, Next::Reply(42));
+        assert_eq!(*seen.lock(), vec![request]);
+        handle.stop().await;
+    }
+
+    /// The retries stop with the client: once it has left, nothing keeps
+    /// knocking on the upstream for it.
+    #[tokio::test]
+    async fn client_leaving_during_an_outage_ends_the_retries() {
+        let (broker, _seen) = flaky_sasl_broker(usize::MAX).await;
+        let handle = start_sasl_proxy(broker, Arc::new(ProtoCorrelator::new())).await;
+        let mut client = tokio::net::TcpStream::connect(handle.local_addr())
+            .await
+            .unwrap();
+        write_frame(&mut client, &api_versions_request(42)).await;
+        let connections = |expected: usize| {
+            let handle = &handle;
+            async move {
+                timeout(Duration::from_secs(5), async {
+                    while handle.summary().active_connections != expected {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .is_ok()
+            }
+        };
+        assert!(connections(1).await);
+
+        drop(client);
+        assert!(connections(0).await, "the connection outlived its client");
+        handle.stop().await;
+    }
+
+    /// The retries do not wait for the client either: with a client that
+    /// has not sent anything yet, the upstream is back before its first
+    /// request, which then goes through like any other.
+    #[tokio::test]
+    async fn upstream_is_retried_for_a_client_that_has_not_spoken_yet() {
+        let (authenticated_tx, authenticated) = oneshot::channel();
+        let (broker, seen) = flaky_sasl_broker_signalling(2, Some(authenticated_tx)).await;
+        let correlator = Arc::new(ProtoCorrelator::new());
+        let handle = start_sasl_proxy(broker, Arc::clone(&correlator)).await;
+        let mut client = tokio::net::TcpStream::connect(handle.local_addr())
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(5), authenticated)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let request = api_versions_request(42);
+        write_frame(&mut client, &request).await;
+        assert_eq!(next_reply(&mut framed_kafka(client)).await, Next::Reply(42));
+        assert_eq!(*seen.lock(), vec![request]);
+        correlator.flush_analysis().await;
+        let rows = correlator.summaries(10);
+        assert_eq!(rows[0].api_name, "ApiVersionsRequest");
+        assert_eq!(rows[0].frame_error, None);
+        handle.stop().await;
+    }
+    /// Produce v9 request body for partition 0 of `orders`: one v2 batch
+    /// of two records.
+    fn produce_request_with_two_records(corr_id: i32) -> Vec<u8> {
+        use kafka_protocol::indexmap::IndexMap;
+        use kafka_protocol::messages::produce_request::{PartitionProduceData, TopicProduceData};
+        use kafka_protocol::messages::{ProduceRequest, RequestHeader, TopicName};
+        use kafka_protocol::protocol::HeaderVersion;
+        use kafka_protocol::records::{
+            Compression, Record, RecordBatchEncoder, RecordEncodeOptions, TimestampType,
+        };
+
+        let records: Vec<Record> = (0..2)
+            .map(|offset: i32| Record {
+                transactional: false,
+                control: false,
+                partition_leader_epoch: 0,
+                producer_id: -1,
+                producer_epoch: -1,
+                timestamp_type: TimestampType::Creation,
+                offset: i64::from(offset),
+                sequence: offset,
+                timestamp: 1_700_000_000_000,
+                key: None,
+                value: Some(bytes::Bytes::from_static(b"v")),
+                headers: IndexMap::new(),
+            })
+            .collect();
+        let mut batch = BytesMut::new();
+        let options = RecordEncodeOptions {
+            version: 2,
+            compression: Compression::None,
+        };
+        RecordBatchEncoder::encode(&mut batch, &records, &options).unwrap();
+
+        let mut partition = PartitionProduceData::default();
+        partition.records = Some(batch.freeze());
+        let mut topic = TopicProduceData::default();
+        topic.name = TopicName(StrBytes::from_static_str("orders"));
+        topic.partition_data = vec![partition];
+        let mut req = ProduceRequest::default();
+        req.acks = -1;
+        req.topic_data = vec![topic];
+        let mut header = RequestHeader::default();
+        header.request_api_key = ApiKey::Produce as i16;
+        header.request_api_version = 9;
+        header.correlation_id = corr_id;
+        let mut out = BytesMut::new();
+        header
+            .encode(&mut out, ProduceRequest::header_version(9))
+            .unwrap();
+        req.encode(&mut out, 9).unwrap();
+        out.to_vec()
+    }
+
+    /// A Produce held during the outage is replayed outside the pump,
+    /// which is where records are extracted: the broker gets it and
+    /// acknowledges it, but its records never reach Messages. They are
+    /// counted as an extraction loss. Control first: with the upstream
+    /// up, the same Produce shows its two records and counts nothing.
+    #[tokio::test]
+    async fn replayed_produce_counts_its_records_as_an_extraction_loss() {
+        for (failed_attempts, in_messages, counted) in [(0, 2, 0), (1, 0, 2)] {
+            let (broker, seen) = flaky_sasl_broker(failed_attempts).await;
+            let correlator = Arc::new(ProtoCorrelator::new());
+            let messages = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let messages_for_sink = Arc::clone(&messages);
+            let sink: RecordSink = Arc::new(move |message| messages_for_sink.lock().push(message));
+            let handle = start_sasl_proxy_with_sink(broker, Arc::clone(&correlator), sink).await;
+            let mut client = tokio::net::TcpStream::connect(handle.local_addr())
+                .await
+                .unwrap();
+            write_frame(&mut client, &produce_request_with_two_records(7)).await;
+            assert_eq!(next_reply(&mut framed_kafka(client)).await, Next::Reply(7));
+            assert_eq!(seen.lock().len(), 1);
+
+            let outcome = || (messages.lock().len(), correlator.record_extraction_drops());
+            let _ = timeout(Duration::from_secs(2), async {
+                while outcome() != (in_messages, counted) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            assert_eq!(
+                outcome(),
+                (in_messages, counted),
+                "(records in Messages, records counted lost) after {failed_attempts} failed attempt(s)"
+            );
+            handle.stop().await;
+        }
+    }
+    /// A cluster whose Metadata response is larger than the capture cap:
+    /// the summary of that response is cut short of the topic the client
+    /// then fetches by id (v13). The proxy has read the whole response,
+    /// so the fetch is still attributed to the topic by name.
+    #[tokio::test]
+    async fn fetch_by_topic_id_is_named_after_a_metadata_response_past_the_capture_cap() {
+        use kafka_protocol::messages::fetch_request::{FetchPartition, FetchTopic};
+        use kafka_protocol::messages::metadata_response::MetadataResponseTopic;
+        use kafka_protocol::messages::{FetchRequest, RequestHeader, TopicName};
+        use kafka_protocol::protocol::HeaderVersion;
+
+        let orders_id = uuid::Uuid::from_u128(0x1111_2222_3333_4444_5555_6666_7777_8888);
+        let topic = |name: String, id: uuid::Uuid| {
+            let mut topic = MetadataResponseTopic::default();
+            topic.name = Some(TopicName(StrBytes::from_string(name)));
+            topic.topic_id = id;
+            topic
+        };
+        let mut metadata = MetadataResponse::default();
+        metadata.topics = (1..=2000u128)
+            .map(|i| {
+                topic(
+                    format!("a-topic-with-a-rather-long-name-{i:04}"),
+                    uuid::Uuid::from_u128(i),
+                )
+            })
+            .collect();
+        // Last, far past the cap.
+        metadata.topics.push(topic("orders".to_owned(), orders_id));
+        let mut metadata_bytes = BytesMut::new();
+        ResponseHeader::default()
+            .with_correlation_id(1)
+            .encode(
+                &mut metadata_bytes,
+                ApiKey::Metadata.response_header_version(12),
+            )
+            .unwrap();
+        metadata.encode(&mut metadata_bytes, 12).unwrap();
+        assert!(metadata_bytes.len() > crate::proxy::PROTO_PAYLOAD_CAP);
+
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (sock, _) = upstream.accept().await.unwrap();
+            let mut framed = framed_kafka(sock);
+            while let Some(Ok(request)) = framed.next().await {
+                let reply = if request[..2] == 3i16.to_be_bytes() {
+                    metadata_bytes.clone().freeze()
+                } else {
+                    bytes::Bytes::copy_from_slice(&request[4..8])
+                };
+                if framed.send(reply).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let correlator = Arc::new(ProtoCorrelator::new());
+        let no_op_sink: RecordSink = Arc::new(|_msg| {});
+        let cfg = ProxyConfig::new(upstream_addr.to_string(), 0);
+        let handle = ProxyHandle::start(cfg, Arc::clone(&correlator), no_op_sink)
+            .await
+            .unwrap();
+        let client = tokio::net::TcpStream::connect(handle.local_addr())
+            .await
+            .unwrap();
+        let mut client = framed_kafka(client);
+
+        // Metadata v12 request, corr_id 1, all topics.
+        let mut metadata_request = Vec::new();
+        metadata_request.extend_from_slice(&3i16.to_be_bytes());
+        metadata_request.extend_from_slice(&12i16.to_be_bytes());
+        metadata_request.extend_from_slice(&1i32.to_be_bytes());
+        metadata_request.extend_from_slice(&(-1i16).to_be_bytes());
+        metadata_request.extend_from_slice(&[0, 0, 0, 0, 0]);
+        client
+            .send(bytes::Bytes::from(metadata_request))
+            .await
+            .unwrap();
+        assert_eq!(next_reply(&mut client).await, Next::Reply(1));
+
+        // Fetch v13 request for partition 0 of `orders`, by id.
+        let mut fetch_topic = FetchTopic::default();
+        fetch_topic.topic_id = orders_id;
+        fetch_topic.partitions = vec![FetchPartition::default()];
+        let mut fetch = FetchRequest::default();
+        fetch.topics = vec![fetch_topic];
+        let mut header = RequestHeader::default();
+        header.request_api_key = ApiKey::Fetch as i16;
+        header.request_api_version = 13;
+        header.correlation_id = 2;
+        let mut fetch_request = BytesMut::new();
+        header
+            .encode(&mut fetch_request, FetchRequest::header_version(13))
+            .unwrap();
+        fetch.encode(&mut fetch_request, 13).unwrap();
+        client.send(fetch_request.freeze()).await.unwrap();
+        assert_eq!(next_reply(&mut client).await, Next::Reply(2));
+
+        correlator.flush_analysis().await;
+        let topics = correlator.session_stats().topics;
+        assert!(
+            topics.iter().any(|t| t.name == "orders" && t.consumed),
+            "`orders` is fetched by id but the session does not show it: {topics:?}"
+        );
         handle.stop().await;
     }
 }

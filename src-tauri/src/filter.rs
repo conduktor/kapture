@@ -478,6 +478,10 @@ fn resolve_envelope<'a>(rest: &[String], message: &'a CapturedMessage) -> Value<
     }
     match field.as_str() {
         "topic" => Value::String(message.topic.as_str()),
+        "topic_id" => match &message.topic_id {
+            Some(id) => Value::String(id.as_str()),
+            None => Value::Null,
+        },
         "partition" => Value::Number(f64::from(message.partition)),
         "offset" => Value::Number(message.offset as f64),
         "timestamp" => Value::String(message.timestamp.as_str()),
@@ -847,5 +851,63 @@ mod tests {
         assert!(matches(
             "fetch.connection_id == 0 && payload.amount > 1000 && fetch.rtt_ms < 5"
         ));
+    }
+
+    // --- expressions the UI builds from a rendered value -------------------
+
+    #[test]
+    fn envelope_topic_id() {
+        // The detail pane offers `envelope.topic_id == "<uuid>"` on every
+        // record that carries a KIP-516 topic id.
+        let mut message = sample();
+        message.topic_id = Some("AAAAAAAAAAAAAAAAAAAAAQ".to_owned());
+        let on = |expr: &str| CompiledFilter::compile(expr).unwrap().matches(&message);
+        assert!(on("envelope.topic_id == \"AAAAAAAAAAAAAAAAAAAAAQ\""));
+        assert!(!on("envelope.topic_id != \"AAAAAAAAAAAAAAAAAAAAAQ\""));
+        assert!(!on("envelope.topic_id == \"AAAAAAAAAAAAAAAAAAAAAg\""));
+        assert!(on("envelope.topic_id"));
+        // Legacy wire formats carry no topic id: absent, not an empty match.
+        assert!(!matches("envelope.topic_id == \"AAAAAAAAAAAAAAAAAAAAAQ\""));
+        assert!(!matches("envelope.topic_id"));
+    }
+
+    #[test]
+    fn number_literal_with_exponent() {
+        // `sample()` has `payload.amount == 1450`.
+        assert!(matches("payload.amount == 1.45e3"));
+        assert!(matches("payload.amount == 145E1"));
+        assert!(matches("payload.amount == 1.45e+3"));
+        assert!(matches("payload.amount == 145000e-2"));
+        assert!(matches("payload.amount > 1e3 && payload.amount < 1e4"));
+        assert!(matches("payload.amount in (1e3, 1.45e3)"));
+        assert!(!matches("payload.amount == -1.45e3"));
+    }
+
+    #[test]
+    fn number_literal_as_the_json_decoder_prints_it() {
+        // `decode.rs` renders a JSON number with `serde_json`'s `to_string`,
+        // which switches to exponent form for small and large magnitudes.
+        // The UI copies that text into the filter verbatim.
+        for source in ["0.0000001", "1e21", "-2.5e-8", "12345678901234567890.0"] {
+            let printed = serde_json::from_str::<serde_json::Value>(source)
+                .unwrap()
+                .to_string();
+            let expr = format!("payload.amount != {printed}");
+            assert!(matches(&expr), "`{expr}` (from `{source}`)");
+        }
+    }
+
+    #[test]
+    fn exponent_needs_digits() {
+        for expr in [
+            "payload.amount == 1e",
+            "payload.amount == 1e+",
+            "payload.amount == e3",
+        ] {
+            assert!(
+                CompiledFilter::compile(expr).is_err(),
+                "`{expr}` must not compile"
+            );
+        }
     }
 }

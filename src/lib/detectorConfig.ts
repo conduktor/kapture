@@ -72,7 +72,7 @@ export const CLASS_B_FIELDS: readonly ClassBField[] = [
     label: "Poll-stall gap",
     unit: "ms",
     mirrors: "max.poll.interval.ms",
-    help: "Flag a consumer whose fetch stream goes silent for longer than this. Set it to your consumer's max.poll.interval.ms (default 300000) for a precise eviction signal; the 10000 default is an early warning.",
+    help: "Flag a consumer whose fetch stream goes silent for longer than this, on top of the fetch.max.wait.ms its previous Fetch asked for. Set it to your consumer's max.poll.interval.ms (default 300000) for a precise eviction signal; the 10000 default is an early warning.",
     integer: true,
   },
   {

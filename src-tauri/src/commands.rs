@@ -13,6 +13,7 @@ use crate::correlator::{
 };
 use crate::error::{KaptureError, Result};
 use crate::filter::CompiledFilter;
+use crate::mcp::McpServerStatus;
 use crate::message::{CapturedMessage, MessageSummary};
 use crate::proxy_upstream::{
     test_upstream, UpstreamSaslConfig, UpstreamSaslMechanism, UpstreamTlsConfig,
@@ -42,38 +43,75 @@ pub const fn app_info() -> AppInfo {
     }
 }
 
+/// What the MCP modal shows. Only `Listening` carries a URL and a
+/// token: when nothing of ours holds the port, an agent configured from
+/// the modal would send the bearer token to whatever does.
 #[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct McpInfo {
-    pub url: String,
-    pub port: u16,
-    pub token: String,
-    pub token_path: String,
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum McpInfo {
+    Listening {
+        url: String,
+        port: u16,
+        token: String,
+        token_path: String,
+    },
+    Starting,
+    Failed {
+        port: u16,
+        reason: String,
+        port_in_use: bool,
+        /// Present when the port is held by another program and an
+        /// earlier run issued a token: the file to delete to have
+        /// another issued. Never the token.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        issued_token_path: Option<String>,
+    },
 }
 
-/// Return the MCP server URL + bearer token so the UI can render a
-/// copy-paste-ready config snippet. The token already lives at
-/// `<config_dir>/mcp-token` (created by `mcp::ensure_token` at boot);
-/// here we just read it back for display. No regeneration on read —
-/// the file is the source of truth.
+impl McpInfo {
+    /// The token is the one the running server checks requests
+    /// against, carried by the status since start. The file is not
+    /// read again: it may have changed, and what it holds now is not
+    /// what a client has to send.
+    #[must_use]
+    pub fn from_status(status: McpServerStatus) -> Self {
+        match status {
+            McpServerStatus::Starting => Self::Starting,
+            McpServerStatus::Failed {
+                port,
+                reason,
+                port_in_use,
+                issued_token_path,
+            } => Self::Failed {
+                port,
+                reason,
+                port_in_use,
+                issued_token_path: issued_token_path
+                    .map(|path| path.to_string_lossy().into_owned()),
+            },
+            McpServerStatus::Listening {
+                port,
+                token,
+                token_path,
+            } => Self::Listening {
+                url: format!("http://127.0.0.1:{port}/mcp"),
+                port,
+                token: token.expose().to_owned(),
+                token_path: token_path.to_string_lossy().into_owned(),
+            },
+        }
+    }
+}
+
+/// Return what the UI needs to render a copy-paste-ready config
+/// snippet — or, when the server is not serving, why there is none.
 #[tauri::command]
-pub fn mcp_info(app: AppHandle) -> Result<McpInfo> {
-    let config_dir = app
-        .path()
-        .app_config_dir()
-        .map_err(|err| KaptureError::Config(format!("config dir unavailable: {err}")))?;
-    let token_path = config_dir.join("mcp-token");
-    let token = std::fs::read_to_string(&token_path)
-        .map_err(|err| KaptureError::Config(format!("read mcp-token: {err}")))?
-        .trim()
-        .to_owned();
-    let port = crate::mcp::default_port();
-    Ok(McpInfo {
-        url: format!("http://127.0.0.1:{port}/mcp"),
-        port,
-        token,
-        token_path: token_path.to_string_lossy().into_owned(),
-    })
+pub fn mcp_info(state: State<'_, AppState>) -> McpInfo {
+    McpInfo::from_status(state.mcp_server_status())
 }
 
 fn empty_to_none(value: Option<String>) -> Option<String> {
@@ -208,12 +246,19 @@ pub struct ProxyTlsArgs {
 }
 
 impl ProxyTlsArgs {
-    fn into_config(self) -> UpstreamTlsConfig {
-        UpstreamTlsConfig {
+    /// Where a TLS configuration submitted by the GUI or by an MCP tool
+    /// becomes one the proxy uses, or is turned down in words.
+    ///
+    /// # Errors
+    /// What [`UpstreamTlsConfig::validate`] refuses.
+    pub fn into_config(self) -> Result<UpstreamTlsConfig> {
+        let config = UpstreamTlsConfig {
             server_name: self.server_name,
             ca_path: empty_to_none(self.ca_path).map(std::path::PathBuf::from),
             skip_hostname_verification: self.skip_hostname_verification,
-        }
+        };
+        config.validate().map_err(KaptureError::Config)?;
+        Ok(config)
     }
 }
 
@@ -277,7 +322,7 @@ pub async fn start_proxy(
     upstream_sasl: Option<ProxySaslArgs>,
     schema_registry_url: Option<String>,
 ) -> Result<ProxyStatus> {
-    let tls = upstream_tls.map(ProxyTlsArgs::into_config);
+    let tls = upstream_tls.map(ProxyTlsArgs::into_config).transpose()?;
     let sasl = upstream_sasl.map(ProxySaslArgs::into_config).transpose()?;
     let registry = schema_registry_url
         .map(|s| s.trim().to_owned())
@@ -522,10 +567,17 @@ pub async fn test_proxy_upstream(
     };
     // Apply the same `server_name` fallback the proxy uses so the
     // probe behaves identically when the user leaves SNI blank.
-    let tls_cfg = upstream_tls.map(|t| {
-        let cfg = t.into_config();
-        crate::proxy_upstream::resolve_server_name(&host, &cfg)
-    });
+    let tls_cfg = match upstream_tls.map(ProxyTlsArgs::into_config).transpose() {
+        Ok(cfg) => cfg.map(|cfg| crate::proxy_upstream::resolve_server_name(&host, &cfg)),
+        Err(err) => {
+            return TestUpstreamResult {
+                ok: false,
+                latency_ms: 0.0,
+                message: err.to_string(),
+                api_versions_count: None,
+            };
+        }
+    };
     let sasl_cfg = match upstream_sasl.map(ProxySaslArgs::into_config).transpose() {
         Ok(c) => c,
         Err(err) => {
@@ -948,4 +1000,61 @@ fn spawn_stats_emitter(app: &AppHandle) {
             let _ = app.emit("kapture:stats", &stats);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tls_args(ca_path: Option<&str>, skip_hostname_verification: bool) -> ProxyTlsArgs {
+        ProxyTlsArgs {
+            server_name: String::new(),
+            ca_path: ca_path.map(str::to_owned),
+            skip_hostname_verification,
+        }
+    }
+
+    /// An empty or blank path is no path: the GUI sends the field as typed.
+    #[test]
+    fn tls_arguments_waiving_the_name_without_a_ca_path_are_refused() {
+        for no_path in [None, Some(""), Some("   ")] {
+            let refusal = tls_args(no_path, true)
+                .into_config()
+                .map(|_| ())
+                .map_err(|err| err.to_string());
+            assert!(
+                refusal
+                    .as_ref()
+                    .is_err_and(|message| message.contains("needs a CA certificate path")),
+                "{no_path:?}: {refusal:?}"
+            );
+        }
+        assert!(tls_args(Some("/ca.pem"), true).into_config().is_ok());
+        assert!(tls_args(None, false).into_config().is_ok());
+    }
+
+    /// The Test button and `kapture_test_upstream` share this function:
+    /// the refusal comes back as its message, and nothing was dialled.
+    #[tokio::test]
+    async fn test_upstream_refuses_the_name_waiver_without_a_ca_path_before_connecting(
+    ) -> std::io::Result<()> {
+        let broker = std::net::TcpListener::bind("127.0.0.1:0")?;
+        broker.set_nonblocking(true)?;
+        let address = broker.local_addr()?.to_string();
+
+        let result = test_proxy_upstream(address, Some(tls_args(None, true)), None).await;
+
+        assert!(!result.ok);
+        assert!(
+            result.message.contains("needs a CA certificate path"),
+            "{}",
+            result.message
+        );
+        assert_eq!(
+            broker.accept().err().map(|err| err.kind()),
+            Some(std::io::ErrorKind::WouldBlock),
+            "a connection was opened for a configuration that is refused"
+        );
+        Ok(())
+    }
 }

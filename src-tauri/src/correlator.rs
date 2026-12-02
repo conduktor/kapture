@@ -30,6 +30,7 @@ use crate::anti_patterns::{AntiPatternsFold, AntiPatternsSnapshot, DetectorConfi
 use crate::proto_decode;
 use crate::proto_event::{ProtoDirection, ProtoEvent};
 use crate::proto_summary::{self, FrameSummary};
+use crate::proxy_topic_ids::TopicIdMap;
 use crate::session_stats::{SessionFold, SessionStats};
 
 const FETCH_API_KEY: i32 = 1;
@@ -94,8 +95,9 @@ pub struct ProtoFrameSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<FrameSummary>,
     /// Set when the proxy accepted the client TCP but couldn't reach
-    /// upstream — the frame was decoded from the client's send but
-    /// never forwarded. UI renders the row in error state.
+    /// upstream when the frame arrived. The frame is forwarded only if
+    /// upstream comes back while the client is still connected; its
+    /// response then follows as usual. UI renders the row in error state.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frame_error: Option<String>,
 }
@@ -181,8 +183,9 @@ pub struct ProtoFrame {
     /// for external taps, the agent-writer delay above.
     pub analysis_lag_ms: f64,
     /// Set when the proxy accepted the client TCP but couldn't reach
-    /// upstream — the frame was read off the client side but never
-    /// forwarded. The string is the upstream-connect error reason
+    /// upstream when the frame was read off the client side. The frame
+    /// is forwarded only if upstream comes back while the client is
+    /// still connected. The string is the upstream-connect error reason
     /// (`Connection refused`, `dns lookup failed`, …). The frontend
     /// renders the row + detail in error state so the user can still
     /// see what the client was trying to send and how it retried.
@@ -359,6 +362,16 @@ pub struct ProtoCorrelator {
     analyzed_frames: AtomicU64,
     record_extraction_drops: AtomicU64,
     agent_drops: AtomicU64,
+    /// `topic_id → name` learned from Metadata responses, for the
+    /// summaries of requests that carry the id alone (Fetch / Produce
+    /// v13+). Cluster knowledge rather than capture history: `clear`
+    /// keeps it, since clients go on using ids they resolved earlier.
+    ///
+    /// Shared with the proxy (`topic_names`), which records into it from
+    /// whole Metadata responses: the summaries this correlator learns
+    /// from stop at the capture cap, and a large cluster's response is
+    /// past it.
+    topic_names: Arc<TopicIdMap>,
 }
 
 #[derive(Debug, Default)]
@@ -382,6 +395,12 @@ impl ProtoCorrelator {
             anti_patterns: Mutex::new(AntiPatternsFold::new(config)),
             ..Self::default()
         }
+    }
+
+    /// The `topic_id → name` table this correlator resolves with.
+    #[must_use]
+    pub fn topic_names(&self) -> Arc<TopicIdMap> {
+        Arc::clone(&self.topic_names)
     }
 
     /// Enqueue analysis without ever blocking Kafka forwarding. The
@@ -479,13 +498,21 @@ impl ProtoCorrelator {
             let summary = if raw_payload.is_empty() {
                 None
             } else {
-                proto_summary::extract_summary(
+                proto_summary::extract_summary_resolving(
                     event.api_key,
                     api_version,
                     event.direction,
                     &raw_payload,
+                    &|topic_id| self.topic_names.lookup(topic_id),
                 )
             };
+            if let Some(FrameSummary::MetadataResponse { topic_ids, .. }) = &summary {
+                for (id, name) in topic_ids {
+                    if let Ok(id) = Uuid::parse_str(id) {
+                        self.topic_names.record(id, name.clone());
+                    }
+                }
+            }
             let client_id = match event.direction {
                 ProtoDirection::Send => {
                     proto_summary::request_client_id(event.api_key, api_version, &raw_payload)
@@ -522,9 +549,15 @@ impl ProtoCorrelator {
             // pushing — the frame may evict before the user opens
             // the Session Activity tab, but the aggregate persists.
             self.session.lock().absorb(&frame, frame.summary.as_ref());
-            self.anti_patterns
-                .lock()
-                .absorb(&frame, frame.summary.as_ref());
+            {
+                let mut detectors = self.anti_patterns.lock();
+                detectors.absorb(&frame, frame.summary.as_ref());
+                // The fold names the topics of its findings from Metadata
+                // summaries, which stop at the capture cap; the table has
+                // what the proxy read in whole responses. A no-op unless
+                // the fold is showing an id it could not name.
+                detectors.learn_topic_names(&self.topic_names);
+            }
             self.frames.lock().push(frame);
             self.analyzed_frames.fetch_add(1, Ordering::Relaxed);
         }
@@ -857,5 +890,498 @@ mod tests {
         c.clear();
         assert_eq!(c.frame_count(), 0);
         assert_eq!(c.analyzed_frames(), 2);
+    }
+
+    const ORDERS_ID: uuid::Uuid = uuid::Uuid::from_u128(0x1111_2222_3333_4444_5555_6666_7777_8888);
+
+    /// Event carrying `[size][header][body]`, the way a tap hands it over.
+    fn wire_event(
+        direction: ProtoDirection,
+        api_key: i32,
+        api_version: i32,
+        header_and_body: &[u8],
+    ) -> ProtoEvent {
+        let mut payload = i32::try_from(header_and_body.len())
+            .unwrap()
+            .to_be_bytes()
+            .to_vec();
+        payload.extend_from_slice(header_and_body);
+        let mut event = ev(direction, api_key, 1, 0.0);
+        event.api_version = api_version;
+        event.payload_size = payload.len();
+        event.payload = payload;
+        event
+    }
+
+    /// Metadata v12 response naming topic `orders` with [`ORDERS_ID`].
+    fn metadata_response_naming_orders() -> ProtoEvent {
+        use bytes::BytesMut;
+        use kafka_protocol::messages::metadata_response::MetadataResponseTopic;
+        use kafka_protocol::messages::{ApiKey, MetadataResponse, ResponseHeader, TopicName};
+        use kafka_protocol::protocol::{Encodable, StrBytes};
+
+        let mut topic = MetadataResponseTopic::default();
+        topic.name = Some(TopicName(StrBytes::from_static_str("orders")));
+        topic.topic_id = ORDERS_ID;
+        let mut resp = MetadataResponse::default();
+        resp.topics = vec![topic];
+        let mut out = BytesMut::new();
+        ResponseHeader::default()
+            .encode(&mut out, ApiKey::Metadata.response_header_version(12))
+            .unwrap();
+        resp.encode(&mut out, 12).unwrap();
+        wire_event(ProtoDirection::Recv, 3, 12, &out)
+    }
+
+    /// Fetch request for partition 0 of one topic, named the way
+    /// `version` does it: by name up to v12, by id from v13 (KIP-516).
+    fn fetch_request_for_orders(version: i16) -> ProtoEvent {
+        use bytes::BytesMut;
+        use kafka_protocol::messages::fetch_request::{FetchPartition, FetchTopic};
+        use kafka_protocol::messages::{ApiKey, FetchRequest, RequestHeader, TopicName};
+        use kafka_protocol::protocol::{Encodable, HeaderVersion, StrBytes};
+
+        let mut topic = FetchTopic::default();
+        topic.topic = TopicName(StrBytes::from_static_str("orders"));
+        topic.topic_id = ORDERS_ID;
+        topic.partitions = vec![FetchPartition::default()];
+        let mut req = FetchRequest::default();
+        req.topics = vec![topic];
+        let mut header = RequestHeader::default();
+        header.request_api_key = ApiKey::Fetch as i16;
+        header.request_api_version = version;
+        header.client_id = Some(StrBytes::from_static_str("consumer-1"));
+        let mut out = BytesMut::new();
+        header
+            .encode(&mut out, FetchRequest::header_version(version))
+            .unwrap();
+        req.encode(&mut out, version).unwrap();
+        wire_event(ProtoDirection::Send, 1, i32::from(version), &out)
+    }
+
+    /// Same for a Produce request (v13 is the first to name by id).
+    fn produce_request_for_orders(version: i16) -> ProtoEvent {
+        use bytes::BytesMut;
+        use kafka_protocol::messages::produce_request::{PartitionProduceData, TopicProduceData};
+        use kafka_protocol::messages::{ApiKey, ProduceRequest, RequestHeader, TopicName};
+        use kafka_protocol::protocol::{Encodable, HeaderVersion, StrBytes};
+
+        let mut topic = TopicProduceData::default();
+        topic.name = TopicName(StrBytes::from_static_str("orders"));
+        topic.topic_id = ORDERS_ID;
+        topic.partition_data = vec![PartitionProduceData::default()];
+        let mut req = ProduceRequest::default();
+        req.acks = -1;
+        req.topic_data = vec![topic];
+        let mut header = RequestHeader::default();
+        header.request_api_key = ApiKey::Produce as i16;
+        header.request_api_version = version;
+        header.client_id = Some(StrBytes::from_static_str("producer-1"));
+        let mut out = BytesMut::new();
+        header
+            .encode(&mut out, ProduceRequest::header_version(version))
+            .unwrap();
+        req.encode(&mut out, version).unwrap();
+        wire_event(ProtoDirection::Send, 0, i32::from(version), &out)
+    }
+
+    /// `(produced, consumed)` of topic `orders` in the session aggregate.
+    fn orders_flags(c: &ProtoCorrelator) -> Option<(bool, bool)> {
+        c.session_stats()
+            .topics
+            .iter()
+            .find(|t| t.name == "orders")
+            .map(|t| (t.produced, t.consumed))
+    }
+
+    /// Control: up to v12 the request names its topic, and the session
+    /// marks it.
+    #[test]
+    fn session_marks_topics_named_on_the_wire() {
+        let c = ProtoCorrelator::new();
+        c.record_event(&fetch_request_for_orders(12));
+        assert_eq!(orders_flags(&c), Some((false, true)));
+        c.record_event(&produce_request_for_orders(12));
+        assert_eq!(orders_flags(&c), Some((true, true)));
+    }
+
+    /// From v13 a Fetch request carries the topic id only. Once a
+    /// Metadata response has named that id, the session marks the topic
+    /// as consumed.
+    #[test]
+    fn session_marks_topic_consumed_for_fetch_by_topic_id() {
+        let c = ProtoCorrelator::new();
+        c.record_event(&metadata_response_naming_orders());
+        c.record_event(&fetch_request_for_orders(13));
+        assert_eq!(orders_flags(&c), Some((false, true)));
+    }
+
+    /// Same for a Produce request, which dropped the name in v13.
+    #[test]
+    fn session_marks_topic_produced_for_produce_by_topic_id() {
+        let c = ProtoCorrelator::new();
+        c.record_event(&metadata_response_naming_orders());
+        c.record_event(&produce_request_for_orders(13));
+        assert_eq!(orders_flags(&c), Some((true, false)));
+    }
+
+    /// An id no Metadata response has named cannot be shown as a topic:
+    /// the request adds nothing to the session, as before.
+    #[test]
+    fn session_ignores_a_topic_id_nothing_has_named() {
+        let c = ProtoCorrelator::new();
+        c.record_event(&fetch_request_for_orders(13));
+        c.record_event(&produce_request_for_orders(13));
+        assert!(c.session_stats().topics.is_empty());
+    }
+
+    /// `clear` drops the history, not what Metadata taught about topic
+    /// ids: a client keeps fetching by an id it resolved before the
+    /// clear, and no new Metadata response comes to name it again.
+    #[test]
+    fn topic_ids_stay_resolved_across_clear() {
+        let c = ProtoCorrelator::new();
+        c.record_event(&metadata_response_naming_orders());
+        c.clear();
+        assert_eq!(orders_flags(&c), None);
+
+        c.record_event(&fetch_request_for_orders(13));
+        assert_eq!(orders_flags(&c), Some((false, true)));
+    }
+
+    /// The frame summaries themselves carry the resolved name, so every
+    /// consumer of a summary sees the same topic as with v12.
+    #[test]
+    fn request_summaries_name_topics_sent_by_id() {
+        let c = ProtoCorrelator::new();
+        c.record_event(&metadata_response_naming_orders());
+        c.record_event(&fetch_request_for_orders(13));
+        c.record_event(&produce_request_for_orders(13));
+
+        let frames = c.summaries(2);
+        let Some(FrameSummary::FetchRequest { topics, .. }) = &frames[0].summary else {
+            unreachable!("frame 0 is the Fetch request: {:?}", frames[0].summary);
+        };
+        assert_eq!(topics, &["orders"]);
+        let Some(FrameSummary::ProduceRequest {
+            topics, partitions, ..
+        }) = &frames[1].summary
+        else {
+            unreachable!("frame 1 is the Produce request: {:?}", frames[1].summary);
+        };
+        assert_eq!(topics, &["orders"]);
+        // Per-partition entries keep the identity the wire gave them.
+        assert_eq!(partitions[0].topic, ORDERS_ID.to_string());
+    }
+
+    const PAYMENTS_ID: uuid::Uuid =
+        uuid::Uuid::from_u128(0x9999_aaaa_bbbb_cccc_dddd_eeee_ffff_0000);
+
+    fn request_event<R>(api: kafka_protocol::messages::ApiKey, version: i16, req: &R) -> ProtoEvent
+    where
+        R: kafka_protocol::protocol::Encodable + kafka_protocol::protocol::HeaderVersion,
+    {
+        use kafka_protocol::messages::RequestHeader;
+        use kafka_protocol::protocol::{Encodable, StrBytes};
+
+        let mut header = RequestHeader::default();
+        header.request_api_key = api as i16;
+        header.request_api_version = version;
+        header.client_id = Some(StrBytes::from_static_str("client-1"));
+        let mut out = bytes::BytesMut::new();
+        header.encode(&mut out, R::header_version(version)).unwrap();
+        req.encode(&mut out, version).unwrap();
+        wire_event(
+            ProtoDirection::Send,
+            i32::from(api as i16),
+            i32::from(version),
+            &out,
+        )
+    }
+
+    fn response_event<R>(
+        api: kafka_protocol::messages::ApiKey,
+        version: i16,
+        resp: &R,
+    ) -> ProtoEvent
+    where
+        R: kafka_protocol::protocol::Encodable,
+    {
+        use kafka_protocol::messages::ResponseHeader;
+        use kafka_protocol::protocol::Encodable;
+
+        let mut out = bytes::BytesMut::new();
+        ResponseHeader::default()
+            .encode(&mut out, api.response_header_version(version))
+            .unwrap();
+        resp.encode(&mut out, version).unwrap();
+        wire_event(
+            ProtoDirection::Recv,
+            i32::from(api as i16),
+            i32::from(version),
+            &out,
+        )
+    }
+
+    /// Produce request writing 8 bytes to partition 0 of `orders` and of
+    /// `payments`, each named the way `version` does it.
+    fn produce_request_for_two_topics(version: i16) -> ProtoEvent {
+        use kafka_protocol::messages::produce_request::{PartitionProduceData, TopicProduceData};
+        use kafka_protocol::messages::{ApiKey, ProduceRequest, TopicName};
+        use kafka_protocol::protocol::StrBytes;
+
+        let mut req = ProduceRequest::default();
+        req.acks = -1;
+        req.topic_data = [("orders", ORDERS_ID), ("payments", PAYMENTS_ID)]
+            .into_iter()
+            .map(|(name, id)| {
+                let mut partition = PartitionProduceData::default();
+                partition.records = Some(bytes::Bytes::from_static(&[0; 8]));
+                let mut topic = TopicProduceData::default();
+                topic.name = TopicName(StrBytes::from_static_str(name));
+                topic.topic_id = id;
+                topic.partition_data = vec![partition];
+                topic
+            })
+            .collect();
+        request_event(ApiKey::Produce, version, &req)
+    }
+
+    /// Produce response rejecting partition 0 of `orders` with `MESSAGE_TOO_LARGE`.
+    fn produce_response_rejecting_orders(version: i16) -> ProtoEvent {
+        use kafka_protocol::messages::produce_response::{
+            PartitionProduceResponse, TopicProduceResponse,
+        };
+        use kafka_protocol::messages::{ApiKey, ProduceResponse, TopicName};
+        use kafka_protocol::protocol::StrBytes;
+
+        let mut partition = PartitionProduceResponse::default();
+        partition.error_code = 10;
+        let mut topic = TopicProduceResponse::default();
+        topic.name = TopicName(StrBytes::from_static_str("orders"));
+        topic.topic_id = ORDERS_ID;
+        topic.partition_responses = vec![partition];
+        let mut resp = ProduceResponse::default();
+        resp.responses = vec![topic];
+        response_event(ApiKey::Produce, version, &resp)
+    }
+
+    fn offset_commit_request_for_orders(version: i16) -> ProtoEvent {
+        use kafka_protocol::messages::offset_commit_request::{
+            OffsetCommitRequestPartition, OffsetCommitRequestTopic,
+        };
+        use kafka_protocol::messages::{ApiKey, GroupId, OffsetCommitRequest, TopicName};
+        use kafka_protocol::protocol::StrBytes;
+
+        let mut topic = OffsetCommitRequestTopic::default();
+        topic.name = TopicName(StrBytes::from_static_str("orders"));
+        topic.topic_id = ORDERS_ID;
+        topic.partitions = vec![OffsetCommitRequestPartition::default()];
+        let mut req = OffsetCommitRequest::default();
+        req.group_id = GroupId(StrBytes::from_static_str("billing"));
+        req.topics = vec![topic];
+        request_event(ApiKey::OffsetCommit, version, &req)
+    }
+
+    /// `OffsetCommit` response failing partition 0 of `orders` with
+    /// `REBALANCE_IN_PROGRESS`.
+    fn offset_commit_response_failing_orders(version: i16) -> ProtoEvent {
+        use kafka_protocol::messages::offset_commit_response::{
+            OffsetCommitResponsePartition, OffsetCommitResponseTopic,
+        };
+        use kafka_protocol::messages::{ApiKey, OffsetCommitResponse, TopicName};
+        use kafka_protocol::protocol::StrBytes;
+
+        let mut partition = OffsetCommitResponsePartition::default();
+        partition.error_code = 27;
+        let mut topic = OffsetCommitResponseTopic::default();
+        topic.name = TopicName(StrBytes::from_static_str("orders"));
+        topic.topic_id = ORDERS_ID;
+        topic.partitions = vec![partition];
+        let mut resp = OffsetCommitResponse::default();
+        resp.topics = vec![topic];
+        response_event(ApiKey::OffsetCommit, version, &resp)
+    }
+
+    /// Summary of the frame `event` becomes, with nothing known about
+    /// topic ids.
+    fn summary_of(event: &ProtoEvent) -> Option<FrameSummary> {
+        let c = ProtoCorrelator::new();
+        c.record_event(event);
+        c.summaries(1).pop().and_then(|frame| frame.summary)
+    }
+
+    /// Two topics sent by id in one Produce v13 stay two topics in the
+    /// per-partition entries, named or not: each is keyed by its id.
+    /// With the name on the wire (v12) the key is the name.
+    #[test]
+    fn produce_partitions_are_keyed_by_topic_id_when_the_wire_has_no_name() {
+        let keys = |version: i16| -> (Vec<String>, Vec<String>) {
+            let Some(FrameSummary::ProduceRequest {
+                partitions,
+                partition_bytes,
+                ..
+            }) = summary_of(&produce_request_for_two_topics(version))
+            else {
+                unreachable!("Produce v{version} has a summary");
+            };
+            (
+                partitions.into_iter().map(|p| p.topic).collect(),
+                partition_bytes.into_iter().map(|p| p.topic).collect(),
+            )
+        };
+        let ids = vec![ORDERS_ID.to_string(), PAYMENTS_ID.to_string()];
+        assert_eq!(keys(13), (ids.clone(), ids));
+        let names = vec!["orders".to_owned(), "payments".to_owned()];
+        assert_eq!(keys(12), (names.clone(), names));
+    }
+
+    /// Same for the partition errors of a Produce response.
+    #[test]
+    fn produce_response_errors_are_keyed_by_topic_id_when_the_wire_has_no_name() {
+        let key = |version: i16| -> String {
+            let Some(FrameSummary::ProduceResponse { mut errors, .. }) =
+                summary_of(&produce_response_rejecting_orders(version))
+            else {
+                unreachable!("ProduceResponse v{version} has a summary");
+            };
+            assert_eq!((errors[0].partition, errors[0].error_code), (0, 10));
+            errors.remove(0).topic
+        };
+        assert_eq!(key(13), ORDERS_ID.to_string());
+        assert_eq!(key(12), "orders");
+    }
+
+    /// `OffsetCommit` names topics by id from v10: the response errors
+    /// are keyed by that id, and the request's topic list carries the
+    /// name once Metadata has given one.
+    #[test]
+    fn offset_commit_by_topic_id_is_keyed_and_named() {
+        let key = |version: i16| -> String {
+            let Some(FrameSummary::OffsetCommitResponse { mut errors, .. }) =
+                summary_of(&offset_commit_response_failing_orders(version))
+            else {
+                unreachable!("OffsetCommitResponse v{version} has a summary");
+            };
+            assert_eq!((errors[0].partition, errors[0].error_code), (0, 27));
+            errors.remove(0).topic
+        };
+        assert_eq!(key(10), ORDERS_ID.to_string());
+        assert_eq!(key(9), "orders");
+
+        let topics = |c: &ProtoCorrelator, version: i16| -> Vec<String> {
+            c.record_event(&offset_commit_request_for_orders(version));
+            let Some(FrameSummary::OffsetCommitRequest { topics, .. }) =
+                c.summaries(1).pop().and_then(|frame| frame.summary)
+            else {
+                unreachable!("OffsetCommitRequest v{version} has a summary");
+            };
+            topics
+        };
+        let c = ProtoCorrelator::new();
+        assert_eq!(topics(&c, 9), ["orders"]);
+        assert!(topics(&c, 10).is_empty(), "nothing has named the id yet");
+        c.record_event(&metadata_response_naming_orders());
+        assert_eq!(topics(&c, 10), ["orders"]);
+    }
+
+    /// Produce v9 request for partition 0 of `logs`: one v2 batch holding
+    /// one record of `value_len` bytes, not idempotent (`producer_id` -1).
+    fn produce_frame(corr_id: i32, acks: i16, value_len: usize) -> Vec<u8> {
+        use kafka_protocol::indexmap::IndexMap;
+        use kafka_protocol::messages::produce_request::{PartitionProduceData, TopicProduceData};
+        use kafka_protocol::messages::{ApiKey, ProduceRequest, RequestHeader, TopicName};
+        use kafka_protocol::protocol::{Encodable, HeaderVersion, StrBytes};
+        use kafka_protocol::records::{
+            Compression, Record, RecordBatchEncoder, RecordEncodeOptions, TimestampType,
+        };
+
+        let record = Record {
+            transactional: false,
+            control: false,
+            partition_leader_epoch: 0,
+            producer_id: -1,
+            producer_epoch: -1,
+            timestamp_type: TimestampType::Creation,
+            offset: 0,
+            sequence: 0,
+            timestamp: 1_700_000_000_000,
+            key: None,
+            value: Some(bytes::Bytes::from(vec![b'x'; value_len])),
+            headers: IndexMap::new(),
+        };
+        let mut batch = bytes::BytesMut::new();
+        let options = RecordEncodeOptions {
+            version: 2,
+            compression: Compression::None,
+        };
+        RecordBatchEncoder::encode(&mut batch, [&record], &options).unwrap();
+
+        let mut partition = PartitionProduceData::default();
+        partition.records = Some(batch.freeze());
+        let mut topic = TopicProduceData::default();
+        topic.name = TopicName(StrBytes::from_static_str("logs"));
+        topic.partition_data = vec![partition];
+        let mut req = ProduceRequest::default();
+        req.acks = acks;
+        req.timeout_ms = 30_000;
+        req.topic_data = vec![topic];
+        let mut header = RequestHeader::default();
+        header.request_api_key = ApiKey::Produce as i16;
+        header.request_api_version = 9;
+        header.correlation_id = corr_id;
+        header.client_id = Some(StrBytes::from_static_str("log-shipper"));
+        let mut out = bytes::BytesMut::new();
+        header
+            .encode(&mut out, ProduceRequest::header_version(9))
+            .unwrap();
+        req.encode(&mut out, 9).unwrap();
+        out.to_vec()
+    }
+
+    /// Record that Produce the way the proxy does: `build_proto_event`
+    /// keeps `PROTO_PAYLOAD_CAP` bytes of it.
+    fn record_produce(c: &ProtoCorrelator, corr_id: i32, acks: i16, value_len: usize) {
+        use crate::proxy::{build_proto_event, ConnectionId, CorrelationMap, ProxyDirection};
+
+        let event = build_proto_event(
+            ProxyDirection::ClientToUpstream,
+            ConnectionId(7),
+            9092,
+            &produce_frame(corr_id, acks, value_len),
+            &CorrelationMap::default(),
+        )
+        .unwrap();
+        c.record_event(&event);
+    }
+
+    /// A Produce larger than the capture cap (100 kB of records here)
+    /// had no summary at all. It is now summarized by its head: known as
+    /// a Produce, with its own `acks`. Under the cap nothing changes.
+    #[test]
+    fn produce_past_the_capture_cap_is_summarized_by_its_head() {
+        let summary = |acks: i16, value_len: usize| {
+            let c = ProtoCorrelator::new();
+            record_produce(&c, 1, acks, value_len);
+            c.summaries(1).pop().and_then(|frame| frame.summary)
+        };
+        for acks in [0, 1, -1] {
+            let under = summary(acks, 100);
+            assert!(
+                matches!(under, Some(FrameSummary::ProduceRequest { acks: read, .. }) if read == acks),
+                "{under:?}"
+            );
+            let past = summary(acks, 100_000);
+            assert!(
+                matches!(
+                    past,
+                    Some(FrameSummary::TruncatedProduceRequest {
+                        transactional: false,
+                        acks: read,
+                    }) if read == acks
+                ),
+                "{past:?}"
+            );
+        }
     }
 }

@@ -57,7 +57,7 @@ pub struct SaveProfileUpstreamTls {
 pub struct SaveProfileUpstreamSasl {
     pub mechanism: String,
     pub username: String,
-    /// `Some(secret)` to set/replace the keychain entry, `Some("")`
+    /// `Some(secret)` to set/replace the `secrets.json` entry, `Some("")`
     /// to clear it, `None` to leave any existing entry untouched.
     pub password: Option<String>,
 }
@@ -78,7 +78,7 @@ pub struct SaveProfileAuth {
     pub mechanism: String,
     pub username: String,
     pub use_tls: bool,
-    /// `Some(...)` to set or replace the SASL keychain password,
+    /// `Some(...)` to set or replace the stored SASL password,
     /// `None` to leave any existing entry untouched, `Some("")`
     /// to clear it.
     pub password: Option<String>,

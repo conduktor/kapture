@@ -63,7 +63,7 @@ impl WireClient {
             client_id: StrBytes::from_static_str("kapture-demo"),
         })
     }
-    fn alloc_corr(&mut self) -> i32 {
+    const fn alloc_corr(&mut self) -> i32 {
         let c = self.next_corr;
         self.next_corr += 1;
         c

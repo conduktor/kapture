@@ -8,7 +8,8 @@
 //!  2. `ProducerPerRecord` — fresh producer (full `ApiVersions` +
 //!     `Metadata` + `InitProducerId` handshake) per record.
 //!  3. `TinyBatches` — `linger.ms=0` + tiny `batch.size`.
-//!  4. `RebalanceLoop` — consumer group re-joining every few seconds.
+//!  4. `RebalanceLoop` — a consumer group going through one generation
+//!     after another, or one of its members re-joining every few seconds.
 //!  5. `StaleLeaderProducing` — `Produce` returns
 //!     `NOT_LEADER_OR_FOLLOWER` / `FENCED_LEADER_EPOCH`.
 //!  6. `MixedApiVersion` — brokers advertising different `max_version`.
@@ -114,12 +115,14 @@ pub enum AntiPatternKind {
     /// position is outside the log (below the log start after retention,
     /// or past the end). A Note on the first one; the `ListOffsets` that
     /// follows shows `auto.offset.reset` at work, a Warn when it jumps to
-    /// latest (unread records skipped). Repeats are a Warn too.
+    /// latest (unread records skipped). Repeats are a Warn too, and stay
+    /// one through the reset that follows them.
     OffsetOutOfRangeOnFetch,
-    /// Repeated `JoinGroup` preferring `cooperative-sticky` (first in the
-    /// offered list) — the KAFKA-12896 leader-retrigger loop or a
-    /// misconfigured incremental rebalance. Distinct from the generic
-    /// `RebalanceLoop`. A v4+ join and its member-id handshake count once.
+    /// The same member sending `JoinGroup` again and again while
+    /// preferring `cooperative-sticky` (first in the offered list) — the
+    /// KAFKA-12896 leader-retrigger loop or a misconfigured incremental
+    /// rebalance. Distinct from the generic `RebalanceLoop`. A v4+ join
+    /// and its member-id handshake count once.
     CooperativeStickyChurn,
     /// `OffsetCommitResponse` per-partition `REBALANCE_IN_PROGRESS` (27)
     /// — client committed mid-rebalance. Commit dropped; can cause
@@ -134,9 +137,9 @@ pub enum AntiPatternKind {
     /// (3) on the same partition — consumer pointed at non-existent
     /// or pending topic (KAFKA-3727).
     UnknownTopicPollLoop,
-    /// Repeated `FindCoordinatorRequest` for the same group within the
-    /// rolling window — coordinator unstable or client churning
-    /// connections.
+    /// Repeated `FindCoordinatorRequest` for the same key on the same
+    /// connection within the rolling window — one client asking again
+    /// and again where its coordinator is: coordinator unstable.
     CoordinatorChurn,
     /// An established `Fetch` stream on a connection went silent for a
     /// long stretch then resumed — the consumer stopped calling `poll()`

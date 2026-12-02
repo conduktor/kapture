@@ -1,11 +1,13 @@
 import js from "@eslint/js";
+import { defineConfig } from "eslint/config";
 import tseslint from "typescript-eslint";
 import react from "eslint-plugin-react";
 import reactHooks from "eslint-plugin-react-hooks";
 import reactRefresh from "eslint-plugin-react-refresh";
 import prettier from "eslint-config-prettier";
+import { fixupPluginRules } from "@eslint/compat";
 
-export default tseslint.config(
+export default defineConfig(
   {
     ignores: ["dist", "src-tauri/target", "src-tauri/gen", "node_modules"],
   },
@@ -35,7 +37,11 @@ export default tseslint.config(
       },
     },
     plugins: {
-      react,
+      // eslint-plugin-react 7.37.5 still calls context.getFilename(), removed
+      // in ESLint 10, and crashes while detecting the React version. Drop the
+      // wrapper once a release declares ESLint 10 support
+      // (jsx-eslint/eslint-plugin-react#4022).
+      react: fixupPluginRules(react),
       "react-hooks": reactHooks,
       "react-refresh": reactRefresh,
     },

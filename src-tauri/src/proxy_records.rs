@@ -3,9 +3,11 @@
 //! `CapturedMessage` instances suitable for the Messages tab.
 //!
 //! Phase 1.5 of proxy mode: Wireshark-style capture only — never
-//! mutates the wire bytes, never blocks the pump on parse errors,
-//! and silently drops anything it can't decode (returns an empty
-//! `Vec`). The forwarded frame is always the original.
+//! mutates the wire bytes, never blocks the pump on parse errors. A
+//! frame whose envelope can't be decoded yields nothing. Inside a
+//! decoded frame, record batches are read one at a time: an unreadable
+//! batch is skipped and counted, the batches around it are kept. The
+//! forwarded frame is always the original.
 //!
 //! The `frame` slices fed to these functions are the codec's per-frame
 //! output: i.e. the body bytes WITHOUT the 4-byte length prefix the
@@ -21,13 +23,14 @@ use kafka_protocol::messages::{
     ApiKey, FetchResponse, ProduceRequest, ProduceResponse, RequestHeader, ResponseHeader,
 };
 use kafka_protocol::protocol::{Decodable, HeaderVersion};
-use kafka_protocol::records::RecordBatchDecoder;
+use kafka_protocol::records::{Record, RecordBatchDecoder};
 use uuid::Uuid;
 
 use crate::correlator::FetchMetadata;
 use crate::decode::decode_payload_lazy_bytes;
 use crate::message::{CapturedMessage, KafkaHeader};
 use crate::proto_event::{ProtoDirection, ProtoEvent};
+use crate::proto_summary::produce_request_head;
 use crate::proxy_topic_ids::TopicIdMap;
 use crate::schema_registry::ConfluentEnvelope;
 
@@ -83,12 +86,23 @@ impl ExtractedRecord {
 pub struct ExtractedProduceRequest {
     pub acks: i16,
     pub records: Vec<ExtractedRecord>,
+    /// Records held by batches that could not be decoded. An
+    /// observation loss: the caller reports it.
+    pub unreadable_records: usize,
+}
+
+/// Records of one Fetch response, and what could not be read from it.
+#[derive(Debug, Default)]
+pub struct ExtractedFetchResponse {
+    pub records: Vec<ExtractedRecord>,
+    /// Same meaning as [`ExtractedProduceRequest::unreadable_records`].
+    pub unreadable_records: usize,
 }
 
 /// Decode the Produce request body sitting in `frame` and pull every
-/// record out. Returns an empty `Vec` on any parse / decode failure —
-/// we never want a malformed Produce frame to bubble up and kill the
-/// proxy pump.
+/// record out. Returns an empty `Vec` when the request itself can't be
+/// decoded — we never want a malformed Produce frame to bubble up and
+/// kill the proxy pump.
 ///
 /// `topic_ids` is consulted on Produce v13+ where the wire field shifted
 /// from `Name` (string) to `TopicId` (UUID) per KIP-516 phase 2.
@@ -114,6 +128,7 @@ pub fn extract_produce_request_bytes(
     let req = ProduceRequest::decode(&mut frame, version).ok()?;
 
     let mut out = Vec::new();
+    let mut unreadable_records = 0usize;
     for topic in &req.topic_data {
         let topic_name = resolve_topic_name(
             version,
@@ -126,19 +141,30 @@ pub fn extract_produce_request_bytes(
             let Some(records_bytes) = &partition.records else {
                 continue;
             };
-            push_records(
+            unreadable_records = unreadable_records.saturating_add(push_records(
                 &topic_name,
                 topic_id_str.as_deref(),
                 partition.index,
                 records_bytes.clone(),
                 &mut out,
-            );
+            ));
         }
     }
     Some(ExtractedProduceRequest {
         acks: req.acks,
         records: out,
+        unreadable_records,
     })
+}
+
+/// `acks` of the Produce request sitting in `frame`, read from its
+/// front: the request header, the nullable `transactional_id` (v3+),
+/// then the field. Topics and records are never looked at, so the answer
+/// does not depend on the rest of the body decoding.
+#[must_use]
+pub fn produce_request_acks(version: i16, mut frame: &[u8]) -> Option<i16> {
+    RequestHeader::decode(&mut frame, ProduceRequest::header_version(version)).ok()?;
+    produce_request_head(version, frame).map(|(_transactional, acks)| acks)
 }
 
 /// Decode the Fetch response body sitting in `frame` and pull every
@@ -170,7 +196,7 @@ pub fn extract_from_fetch_response(
         fetch_corr_id,
         fetch_connection_id,
     )
-    .unwrap_or_default()
+    .map_or_else(Vec::new, |response| response.records)
 }
 
 #[must_use]
@@ -180,13 +206,13 @@ pub fn extract_from_fetch_response_bytes(
     topic_ids: &TopicIdMap,
     fetch_corr_id: i32,
     fetch_connection_id: i32,
-) -> Option<Vec<ExtractedRecord>> {
+) -> Option<ExtractedFetchResponse> {
     // Fetch v0-v11: header v0 (no tagged fields). v12+: header v1.
     let header_version = ApiKey::Fetch.response_header_version(version);
     let _hdr = ResponseHeader::decode(&mut frame, header_version).ok()?;
     let resp = FetchResponse::decode(&mut frame, version).ok()?;
 
-    let mut out = Vec::new();
+    let mut out = ExtractedFetchResponse::default();
     for topic in &resp.responses {
         let topic_name = resolve_topic_name(
             version,
@@ -202,7 +228,7 @@ pub fn extract_from_fetch_response_bytes(
             if records_bytes.is_empty() {
                 continue;
             }
-            push_records_fetch(
+            let unreadable = push_records_fetch(
                 &topic_name,
                 topic_id_str.as_deref(),
                 partition.partition_index,
@@ -210,8 +236,9 @@ pub fn extract_from_fetch_response_bytes(
                 version,
                 fetch_corr_id,
                 fetch_connection_id,
-                &mut out,
+                &mut out.records,
             );
+            out.unreadable_records = out.unreadable_records.saturating_add(unreadable);
         }
     }
     Some(out)
@@ -331,47 +358,114 @@ fn uuid_or_none(topic_id: Uuid) -> Option<String> {
     }
 }
 
-/// Decode every `RecordBatch` in `records_bytes` and push the
-/// flattened `ExtractedRecord` list onto `out`. Decode failures here
-/// are swallowed — the wire bytes are always forwarded verbatim by the
-/// caller, so partial extraction (some records, then a malformed
-/// batch) is acceptable.
+/// Size of the `baseOffset: i64 | batchLength: i32` prefix that opens a
+/// record batch. A legacy (magic 0/1) message-set entry opens the same
+/// way, so the prefix frames both.
+const BATCH_PREFIX_LEN: usize = 12;
+const BATCH_LENGTH_OFFSET: usize = 8;
+const BATCH_MAGIC_OFFSET: usize = 16;
+const BATCH_RECORD_COUNT_OFFSET: usize = 57;
+/// Smallest `batchLength` an entry can declare: a legacy message with
+/// neither key nor value, and a v2 batch reduced to its header.
+const MIN_LEGACY_ENTRY_LENGTH: usize = 14;
+const MIN_V2_BATCH_LENGTH: usize = 49;
+
+/// Walk the record batches of one partition and hand every decoded
+/// record to `push`. Returns how many records were lost to batches that
+/// could not be decoded.
 ///
-/// Produce-side variant: `fetch_*` fields are all `None` because there
-/// is no Fetch frame to backlink to.
+/// Batches are framed and decoded one at a time, so one bad batch does
+/// not take its neighbours with it:
+///  * a v2 batch that fails to decode (CRC mismatch, unknown codec) is
+///    skipped and counted; the walk goes on with the next one;
+///  * a legacy (magic 0/1) or unknown-format entry is skipped without
+///    being decoded, and counted as one record;
+///  * a tail shorter than the batch it announces is not a loss. A broker
+///    bounds a partition's slice in bytes, so a Fetch response usually
+///    ends inside a batch that the client ignores and fetches again;
+///  * a length no entry can have (negative, or below the smallest entry
+///    of its format) leaves nothing to frame on: the walk stops and one
+///    loss is counted. Stepping over it would mean one bogus "entry"
+///    every 12 bytes of whatever follows.
+fn decode_batches(mut record_set: Bytes, mut push: impl FnMut(Record)) -> usize {
+    let mut unreadable = 0usize;
+    while record_set.len() >= BATCH_PREFIX_LEN {
+        let declared = i32::from_be_bytes([
+            record_set[BATCH_LENGTH_OFFSET],
+            record_set[BATCH_LENGTH_OFFSET + 1],
+            record_set[BATCH_LENGTH_OFFSET + 2],
+            record_set[BATCH_LENGTH_OFFSET + 3],
+        ]);
+        let Some(batch_length) = usize::try_from(declared)
+            .ok()
+            .filter(|length| *length >= MIN_LEGACY_ENTRY_LENGTH)
+        else {
+            return unreadable.saturating_add(1);
+        };
+        let frame_len = BATCH_PREFIX_LEN.saturating_add(batch_length);
+        if record_set.len() < frame_len {
+            break;
+        }
+        let mut batch = record_set.split_to(frame_len);
+        if batch[BATCH_MAGIC_OFFSET] != 2 {
+            unreadable = unreadable.saturating_add(1);
+            continue;
+        }
+        if batch_length < MIN_V2_BATCH_LENGTH {
+            return unreadable.saturating_add(1);
+        }
+        let held = declared_record_count(&batch);
+        match RecordBatchDecoder::decode(&mut batch) {
+            Ok(set) => set.records.into_iter().for_each(&mut push),
+            Err(_) => unreadable = unreadable.saturating_add(held),
+        }
+    }
+    unreadable
+}
+
+/// How many records an unreadable v2 batch stood for: the `recordCount`
+/// of its header, at least one. Capped by the batch size so a corrupt
+/// count cannot inflate the loss counter.
+fn declared_record_count(batch: &[u8]) -> usize {
+    let declared = batch
+        .get(BATCH_RECORD_COUNT_OFFSET..BATCH_RECORD_COUNT_OFFSET + 4)
+        .and_then(|count| <[u8; 4]>::try_from(count).ok())
+        .and_then(|count| usize::try_from(i32::from_be_bytes(count)).ok())
+        .unwrap_or(1);
+    declared.min(batch.len()).max(1)
+}
+
+/// Push the records of one Produce partition onto `out`; returns the
+/// number of records lost to unreadable batches (see [`decode_batches`]).
+/// `fetch_*` fields are all `None` because there is no Fetch frame to
+/// backlink to.
 fn push_records(
     topic: &str,
     topic_id: Option<&str>,
     partition: i32,
     records_bytes: Bytes,
     out: &mut Vec<ExtractedRecord>,
-) {
-    let mut buf = records_bytes;
-    let Ok(batches) = RecordBatchDecoder::decode_all(&mut buf) else {
-        return;
-    };
-    for batch in batches {
-        for rec in batch.records {
-            let headers = rec
-                .headers
-                .into_iter()
-                .map(|(k, v)| (k.to_string(), v))
-                .collect();
-            out.push(ExtractedRecord {
-                topic: topic.to_owned(),
-                topic_id: topic_id.map(ToOwned::to_owned),
-                partition,
-                offset: rec.offset,
-                timestamp_ms: rec.timestamp,
-                key: rec.key,
-                value: rec.value,
-                headers,
-                fetch_api_version: None,
-                fetch_corr_id: None,
-                fetch_connection_id: None,
-            });
-        }
-    }
+) -> usize {
+    decode_batches(records_bytes, |rec| {
+        let headers = rec
+            .headers
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+        out.push(ExtractedRecord {
+            topic: topic.to_owned(),
+            topic_id: topic_id.map(ToOwned::to_owned),
+            partition,
+            offset: rec.offset,
+            timestamp_ms: rec.timestamp,
+            key: rec.key,
+            value: rec.value,
+            headers,
+            fetch_api_version: None,
+            fetch_corr_id: None,
+            fetch_connection_id: None,
+        });
+    })
 }
 
 /// Fetch-side variant: stamps the originating Fetch frame's coordinates
@@ -386,33 +480,27 @@ fn push_records_fetch(
     fetch_corr_id: i32,
     fetch_connection_id: i32,
     out: &mut Vec<ExtractedRecord>,
-) {
-    let mut buf = records_bytes;
-    let Ok(batches) = RecordBatchDecoder::decode_all(&mut buf) else {
-        return;
-    };
-    for batch in batches {
-        for rec in batch.records {
-            let headers = rec
-                .headers
-                .into_iter()
-                .map(|(k, v)| (k.to_string(), v))
-                .collect();
-            out.push(ExtractedRecord {
-                topic: topic.to_owned(),
-                topic_id: topic_id.map(ToOwned::to_owned),
-                partition,
-                offset: rec.offset,
-                timestamp_ms: rec.timestamp,
-                key: rec.key,
-                value: rec.value,
-                headers,
-                fetch_api_version: Some(fetch_api_version),
-                fetch_corr_id: Some(fetch_corr_id),
-                fetch_connection_id: Some(fetch_connection_id),
-            });
-        }
-    }
+) -> usize {
+    decode_batches(records_bytes, |rec| {
+        let headers = rec
+            .headers
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+        out.push(ExtractedRecord {
+            topic: topic.to_owned(),
+            topic_id: topic_id.map(ToOwned::to_owned),
+            partition,
+            offset: rec.offset,
+            timestamp_ms: rec.timestamp,
+            key: rec.key,
+            value: rec.value,
+            headers,
+            fetch_api_version: Some(fetch_api_version),
+            fetch_corr_id: Some(fetch_corr_id),
+            fetch_connection_id: Some(fetch_connection_id),
+        });
+    })
 }
 
 /// Build a `CapturedMessage` from one `ExtractedRecord`. The `conn_id`
@@ -539,6 +627,7 @@ mod tests {
     use kafka_protocol::messages::produce_request::{PartitionProduceData, TopicProduceData};
     use kafka_protocol::messages::{
         ApiKey, FetchResponse, ProduceRequest, RequestHeader, ResponseHeader, TopicName,
+        TransactionalId,
     };
     use kafka_protocol::protocol::{Encodable, HeaderVersion, StrBytes};
     use kafka_protocol::records::{
@@ -990,5 +1079,490 @@ mod tests {
         }
 
         pump_task.abort();
+    }
+
+    /// Produce v9 request body (header included, no length prefix)
+    /// carrying one record set per `(topic, record_set)` entry, all on
+    /// partition 0.
+    fn build_multi_topic_produce_request(corr_id: i32, topics: &[(&str, Bytes)]) -> Vec<u8> {
+        let mut req = ProduceRequest::default();
+        req.acks = -1;
+        req.timeout_ms = 30_000;
+        req.topic_data = topics
+            .iter()
+            .map(|(topic, record_set)| {
+                let mut p = PartitionProduceData::default();
+                p.index = 0;
+                p.records = Some(record_set.clone());
+                let mut t = TopicProduceData::default();
+                t.name = TopicName(StrBytes::from_string((*topic).to_owned()));
+                t.partition_data = vec![p];
+                t
+            })
+            .collect();
+        let mut out = BytesMut::new();
+        let mut header = RequestHeader::default();
+        header.request_api_key = ApiKey::Produce as i16;
+        header.request_api_version = 9;
+        header.correlation_id = corr_id;
+        header.client_id = Some(StrBytes::from_static_str("test"));
+        header
+            .encode(&mut out, ProduceRequest::header_version(9))
+            .unwrap();
+        req.encode(&mut out, 9).unwrap();
+        out.to_vec()
+    }
+
+    /// Produce v9 response body (header included) acknowledging partition
+    /// 0 of each topic at the given base offset.
+    fn build_produce_response(corr_id: i32, base_offsets: &[(&str, i64)]) -> Bytes {
+        use kafka_protocol::messages::produce_response::{
+            PartitionProduceResponse, TopicProduceResponse,
+        };
+
+        let mut resp = ProduceResponse::default();
+        resp.responses = base_offsets
+            .iter()
+            .map(|(topic, base_offset)| {
+                let mut p = PartitionProduceResponse::default();
+                p.index = 0;
+                p.base_offset = *base_offset;
+                let mut t = TopicProduceResponse::default();
+                t.name = TopicName(StrBytes::from_string((*topic).to_owned()));
+                t.partition_responses = vec![p];
+                t
+            })
+            .collect();
+        let mut out = BytesMut::new();
+        let mut header = ResponseHeader::default();
+        header.correlation_id = corr_id;
+        header
+            .encode(&mut out, ApiKey::Produce.response_header_version(9))
+            .unwrap();
+        resp.encode(&mut out, 9).unwrap();
+        out.freeze()
+    }
+
+    /// Send `request` through `run_pump_with_rewrite` to a fake broker
+    /// that answers with `reply`; return the sink's content once it
+    /// holds `expected` records.
+    async fn exchange_through_pump(
+        correlator: std::sync::Arc<crate::correlator::ProtoCorrelator>,
+        request: Vec<u8>,
+        reply: Bytes,
+        expected: usize,
+    ) -> Vec<CapturedMessage> {
+        use std::sync::Arc;
+
+        use futures::{SinkExt, StreamExt};
+        use parking_lot::Mutex as PMutex;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::{TcpListener, TcpStream};
+
+        use crate::proxy::{
+            framed_kafka, run_pump_with_rewrite, BrokerMap, ConnectionId, CorrelationMap,
+        };
+        use crate::proxy_handle::RecordSink;
+        use crate::proxy_provisioner::BrokerProvisioner;
+
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let upstream_task = tokio::spawn(async move {
+            let (sock, _) = upstream.accept().await.unwrap();
+            let mut framed = framed_kafka(sock);
+            let _req = framed.next().await.unwrap().unwrap();
+            framed.send(reply).await.unwrap();
+        });
+
+        let client_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_listener.local_addr().unwrap();
+        let captured: Arc<PMutex<Vec<CapturedMessage>>> = Arc::new(PMutex::new(Vec::new()));
+        let captured_for_sink = Arc::clone(&captured);
+        let sink: RecordSink = Arc::new(move |msg: CapturedMessage| {
+            captured_for_sink.lock().push(msg);
+        });
+        let provisioner: Arc<dyn BrokerProvisioner> = Arc::new(BrokerMap::new());
+        let pump_task = tokio::spawn(async move {
+            let (client_sock, _) = client_listener.accept().await.unwrap();
+            let upstream_sock = TcpStream::connect(upstream_addr).await.unwrap();
+            let _ = run_pump_with_rewrite(
+                ConnectionId(42),
+                0,
+                framed_kafka(client_sock),
+                upstream_sock,
+                correlator,
+                Arc::new(CorrelationMap::default()),
+                provisioner,
+                sink,
+                Arc::new(TopicIdMap::new()),
+            )
+            .await;
+        });
+
+        let mut client = TcpStream::connect(client_addr).await.unwrap();
+        let len = u32::try_from(request.len()).unwrap();
+        client.write_all(&len.to_be_bytes()).await.unwrap();
+        client.write_all(&request).await.unwrap();
+        upstream_task.await.unwrap();
+        // Records are emitted right after the response is forwarded.
+        let mut framed_client = framed_kafka(client);
+        let _ = framed_client.next().await;
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while captured.lock().len() < expected {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        pump_task.abort();
+        let records = captured.lock().clone();
+        records
+    }
+
+    /// Fetch v12 response body (header included) whose single partition
+    /// carries `record_set` verbatim.
+    fn build_fetch_response_with_record_set(record_set: Bytes) -> Vec<u8> {
+        let mut p = PartitionData::default();
+        p.partition_index = 0;
+        p.high_watermark = 100;
+        p.last_stable_offset = 100;
+        p.records = Some(record_set);
+        let mut topic_resp = FetchableTopicResponse::default();
+        topic_resp.topic = TopicName(StrBytes::from_static_str("backlog"));
+        topic_resp.partitions = vec![p];
+        let mut resp = FetchResponse::default();
+        resp.responses = vec![topic_resp];
+        let mut out = BytesMut::new();
+        ResponseHeader::default()
+            .encode(&mut out, ApiKey::Fetch.response_header_version(12))
+            .unwrap();
+        resp.encode(&mut out, 12).unwrap();
+        out.to_vec()
+    }
+
+    fn concat(parts: &[&[u8]]) -> Bytes {
+        Bytes::from(parts.concat())
+    }
+
+    /// Offsets extracted from a Fetch response carrying `record_set`,
+    /// and the number of records reported unreadable.
+    fn fetched(record_set: Bytes) -> (Vec<i64>, usize) {
+        let bytes = build_fetch_response_with_record_set(record_set);
+        let response =
+            extract_from_fetch_response_bytes(12, Bytes::from(bytes), &TopicIdMap::new(), 1, 1)
+                .unwrap();
+        let offsets = response.records.iter().map(|r| r.offset).collect();
+        (offsets, response.unreadable_records)
+    }
+
+    /// One v2 batch of two records (offsets 1 and 2) that fails its CRC.
+    fn corrupt_batch() -> Vec<u8> {
+        let mut batch =
+            encode_record_batch(&[make_record(1, b"k1", b"v1"), make_record(2, b"k2", b"v2")])
+                .to_vec();
+        *batch.last_mut().unwrap() ^= 0xFF;
+        batch
+    }
+
+    /// A broker bounds a partition's record set in bytes, not in batches:
+    /// the slice usually ends inside a batch, which clients ignore and
+    /// fetch again. The complete batches in front of it are extracted,
+    /// and the cut tail is not a loss.
+    #[test]
+    fn fetch_keeps_the_complete_batches_in_front_of_a_cut_one() {
+        let first =
+            encode_record_batch(&[make_record(0, b"k0", b"v0"), make_record(1, b"k1", b"v1")]);
+        let second = encode_record_batch(&[make_record(2, b"k2", b"v2")]);
+        let cut = encode_record_batch(&[make_record(3, b"k3", b"v3")]);
+
+        // Control: without the cut tail both batches come out.
+        assert_eq!(fetched(concat(&[&first, &second])), (vec![0, 1, 2], 0));
+        for kept in [cut.len() / 2, 11, 1] {
+            assert_eq!(
+                fetched(concat(&[&first, &second, &cut[..kept]])),
+                (vec![0, 1, 2], 0),
+                "tail of {kept} byte(s)"
+            );
+        }
+    }
+
+    /// A batch that fails its CRC is skipped and its records counted;
+    /// the batches around it are still extracted.
+    #[test]
+    fn fetch_keeps_the_batches_around_an_unreadable_one() {
+        let first = encode_record_batch(&[make_record(0, b"k0", b"v0")]);
+        let last = encode_record_batch(&[make_record(3, b"k3", b"v3")]);
+
+        assert_eq!(
+            fetched(concat(&[&first, &corrupt_batch(), &last])),
+            (vec![0, 3], 2)
+        );
+    }
+
+    /// A legacy (magic 1) message-set entry is not decoded: it counts as
+    /// one lost record and the v2 batches around it are kept.
+    #[test]
+    fn fetch_skips_a_legacy_message_set_entry() {
+        let first = encode_record_batch(&[make_record(0, b"k0", b"v0")]);
+        let mut legacy = Vec::new();
+        legacy.extend_from_slice(&1i64.to_be_bytes()); // offset
+        legacy.extend_from_slice(&24i32.to_be_bytes()); // message size
+        legacy.extend_from_slice(&0u32.to_be_bytes()); // crc
+        legacy.extend_from_slice(&[1, 0]); // magic 1, attributes
+        legacy.extend_from_slice(&1_700_000_000_000i64.to_be_bytes()); // timestamp
+        legacy.extend_from_slice(&(-1i32).to_be_bytes()); // null key
+        legacy.extend_from_slice(&2i32.to_be_bytes());
+        legacy.extend_from_slice(b"v1");
+        let last = encode_record_batch(&[make_record(2, b"k2", b"v2")]);
+
+        assert_eq!(fetched(concat(&[&first, &legacy, &last])), (vec![0, 2], 1));
+    }
+
+    /// With a negative batch length there is no next batch to find: the
+    /// walk stops there, keeps what it had, and counts one loss.
+    #[test]
+    fn fetch_stops_at_a_negative_batch_length() {
+        let first = encode_record_batch(&[make_record(0, b"k0", b"v0")]);
+        let mut broken = encode_record_batch(&[make_record(1, b"k1", b"v1")]).to_vec();
+        broken[8..12].copy_from_slice(&(-1i32).to_be_bytes());
+        let last = encode_record_batch(&[make_record(2, b"k2", b"v2")]);
+
+        assert_eq!(fetched(concat(&[&first, &broken, &last])), (vec![0], 1));
+    }
+
+    /// A zero-filled entry declaring `batch_length` bytes after its
+    /// 12-byte prefix, with `magic` where an entry that long keeps it.
+    fn stub_entry(batch_length: usize, magic: u8) -> Vec<u8> {
+        let mut entry = vec![0u8; 12 + batch_length];
+        entry[8..12].copy_from_slice(&i32::try_from(batch_length).unwrap().to_be_bytes());
+        if let Some(byte) = entry.get_mut(16) {
+            *byte = magic;
+        }
+        entry
+    }
+
+    /// A record set of zeros declares a batch of length 0, over and
+    /// over. It is one unreadable thing, not one per 12 bytes.
+    #[test]
+    fn zeroed_record_set_is_a_single_loss() {
+        for len in [12, 300, 1024 * 1024] {
+            assert_eq!(
+                fetched(Bytes::from(vec![0u8; len])),
+                (vec![], 1),
+                "{len} zero bytes"
+            );
+        }
+    }
+
+    /// No entry is shorter than a legacy message without key or value
+    /// (14 bytes after the prefix). A smaller length is not a frame to
+    /// step over: the walk stops there, like on a negative one. From 14
+    /// on, a legacy entry is stepped over and the next batch is read.
+    #[test]
+    fn walk_stops_at_a_length_below_the_smallest_entry() {
+        let first = encode_record_batch(&[make_record(0, b"k0", b"v0")]);
+        let last = encode_record_batch(&[make_record(2, b"k2", b"v2")]);
+        for batch_length in 0..=40 {
+            let expected = if batch_length < 14 {
+                (vec![0], 1)
+            } else {
+                (vec![0, 2], 1)
+            };
+            assert_eq!(
+                fetched(concat(&[&first, &stub_entry(batch_length, 0), &last])),
+                expected,
+                "legacy entry of length {batch_length}"
+            );
+        }
+    }
+
+    /// A v2 batch is never shorter than its header (49 bytes after the
+    /// prefix): below that the walk stops; from there on the batch is
+    /// decoded, found unreadable, and stepped over.
+    #[test]
+    fn walk_stops_at_a_v2_batch_shorter_than_its_header() {
+        let first = encode_record_batch(&[make_record(0, b"k0", b"v0")]);
+        let last = encode_record_batch(&[make_record(2, b"k2", b"v2")]);
+        let valid_len = last.len() - 12;
+        for batch_length in 14..=valid_len {
+            let expected = if batch_length < 49 {
+                (vec![0], 1)
+            } else {
+                (vec![0, 2], 1)
+            };
+            assert_eq!(
+                fetched(concat(&[&first, &stub_entry(batch_length, 2), &last])),
+                expected,
+                "v2 batch of length {batch_length}"
+            );
+        }
+    }
+
+    /// An entry of a format this decoder does not know is stepped over
+    /// like a legacy one.
+    #[test]
+    fn walk_steps_over_an_entry_of_unknown_magic() {
+        let first = encode_record_batch(&[make_record(0, b"k0", b"v0")]);
+        let last = encode_record_batch(&[make_record(2, b"k2", b"v2")]);
+        assert_eq!(
+            fetched(concat(&[&first, &stub_entry(30, 9), &last])),
+            (vec![0, 2], 1)
+        );
+    }
+
+    /// The loss of an unreadable batch is its header's record count, but
+    /// never more than the batch could hold.
+    #[test]
+    fn unreadable_batch_with_an_absurd_record_count_is_capped() {
+        let mut batch = corrupt_batch();
+        batch[57..61].copy_from_slice(&i32::MAX.to_be_bytes());
+        let batch_len = batch.len();
+
+        let (offsets, unreadable) = fetched(Bytes::from(batch));
+        assert!(offsets.is_empty());
+        assert_eq!(unreadable, batch_len);
+    }
+
+    /// Produce side, same rule: the unreadable batch of one partition is
+    /// counted, the other partition's records are kept.
+    #[test]
+    fn produce_keeps_the_readable_partitions_and_counts_the_unreadable_batch() {
+        let good = encode_record_batch(&[make_record(0, b"k0", b"v0")]);
+        let bytes = build_multi_topic_produce_request(
+            7,
+            &[("orders", Bytes::from(corrupt_batch())), ("payments", good)],
+        );
+
+        let request =
+            extract_produce_request_bytes(9, Bytes::from(bytes), &TopicIdMap::new()).unwrap();
+        let topics: Vec<&str> = request.records.iter().map(|r| r.topic.as_str()).collect();
+        assert_eq!(topics, vec!["payments"]);
+        assert_eq!(request.unreadable_records, 2);
+    }
+
+    /// The pump reports unreadable batches as record-extraction drops,
+    /// for a Fetch response and for a Produce request.
+    #[tokio::test]
+    async fn pump_counts_unreadable_batches_as_extraction_drops() {
+        use std::sync::Arc;
+
+        use crate::correlator::ProtoCorrelator;
+
+        // Fetch v12 request, corr_id 0, null client id.
+        let mut fetch_request = Vec::new();
+        fetch_request.extend_from_slice(&1i16.to_be_bytes());
+        fetch_request.extend_from_slice(&12i16.to_be_bytes());
+        fetch_request.extend_from_slice(&0i32.to_be_bytes());
+        fetch_request.extend_from_slice(&(-1i16).to_be_bytes());
+        let first = encode_record_batch(&[make_record(0, b"k0", b"v0")]);
+        let fetch_reply = build_fetch_response_with_record_set(concat(&[&first, &corrupt_batch()]));
+        let correlator = Arc::new(ProtoCorrelator::new());
+        let captured = exchange_through_pump(
+            Arc::clone(&correlator),
+            fetch_request,
+            Bytes::from(fetch_reply),
+            1,
+        )
+        .await;
+        assert_eq!(captured.len(), 1);
+        assert_eq!(correlator.record_extraction_drops(), 2);
+
+        let produce_request = build_multi_topic_produce_request(
+            7,
+            &[
+                ("orders", Bytes::from(corrupt_batch())),
+                ("payments", first),
+            ],
+        );
+        let produce_reply = build_produce_response(7, &[("orders", 100), ("payments", 500)]);
+        let correlator = Arc::new(ProtoCorrelator::new());
+        let captured =
+            exchange_through_pump(Arc::clone(&correlator), produce_request, produce_reply, 1).await;
+        assert_eq!(captured.len(), 1);
+        assert_eq!(correlator.record_extraction_drops(), 2);
+    }
+
+    /// `acks` is read the same for every Produce version the vendored
+    /// crate encodes, with and without a transactional id.
+    #[test]
+    fn produce_request_acks_reads_every_encodable_version() {
+        for version in 3..=13 {
+            for transactional_id in [None, Some("txn-1")] {
+                for acks in [0, 1, -1] {
+                    let mut req = ProduceRequest::default();
+                    req.transactional_id =
+                        transactional_id.map(|id| TransactionalId(StrBytes::from_static_str(id)));
+                    req.acks = acks;
+                    req.timeout_ms = 30_000;
+                    let mut header = RequestHeader::default();
+                    header.request_api_key = ApiKey::Produce as i16;
+                    header.request_api_version = version;
+                    header.correlation_id = 7;
+                    header.client_id = Some(StrBytes::from_static_str("test"));
+                    let mut out = BytesMut::new();
+                    header
+                        .encode(&mut out, ProduceRequest::header_version(version))
+                        .unwrap();
+                    req.encode(&mut out, version).unwrap();
+
+                    assert_eq!(
+                        produce_request_acks(version, &out),
+                        Some(acks),
+                        "Produce v{version} transactional_id={transactional_id:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A frame that ends before `acks` has no answer.
+    #[test]
+    fn produce_request_acks_is_none_for_a_frame_cut_before_the_field() {
+        let mut req = ProduceRequest::default();
+        req.transactional_id = Some(TransactionalId(StrBytes::from_static_str("txn-1")));
+        let mut header = RequestHeader::default();
+        header.request_api_key = ApiKey::Produce as i16;
+        header.request_api_version = 9;
+        header.client_id = Some(StrBytes::from_static_str("test"));
+        let mut out = BytesMut::new();
+        header
+            .encode(&mut out, ProduceRequest::header_version(9))
+            .unwrap();
+        let header_len = out.len();
+        req.encode(&mut out, 9).unwrap();
+
+        // Header, then the 6 bytes of the compact transactional id.
+        let acks_end = header_len + 6 + 2;
+        assert_eq!(produce_request_acks(9, &out[..acks_end]), Some(0));
+        for cut in 0..acks_end {
+            assert_eq!(produce_request_acks(9, &out[..cut]), None, "cut at {cut}");
+        }
+    }
+
+    /// One Produce request, two topics, both on partition 0: each topic's
+    /// records are numbered from that topic's own base offset.
+    #[tokio::test]
+    async fn pump_backfills_produce_offsets_per_topic_partition() {
+        let batch = |count: u8| -> Bytes {
+            let records: Vec<Record> = (0..count)
+                .map(|i| make_record(i64::from(i), &[b'k', b'0' + i], b"v"))
+                .collect();
+            encode_record_batch(&records)
+        };
+        let request =
+            build_multi_topic_produce_request(7, &[("orders", batch(3)), ("payments", batch(2))]);
+        let reply = build_produce_response(7, &[("orders", 100), ("payments", 500)]);
+
+        let correlator = std::sync::Arc::new(crate::correlator::ProtoCorrelator::new());
+        let captured = exchange_through_pump(correlator, request, reply, 5).await;
+        let offsets_of = |topic: &str| -> Vec<i64> {
+            captured
+                .iter()
+                .filter(|m| m.topic == topic)
+                .map(|m| m.offset)
+                .collect()
+        };
+        assert_eq!(offsets_of("orders"), vec![100, 101, 102]);
+        assert_eq!(offsets_of("payments"), vec![500, 501]);
     }
 }

@@ -87,8 +87,11 @@ export function TapDialog({
       .then(({ socketPath, attach: res }) => {
         if (!res.success) {
           // Attach failed — tear the listener down so the next
-          // attempt starts clean. The user sees the attacher log.
+          // attempt starts clean. The user sees the attacher log, under
+          // a headline this dialog must show itself: nothing else
+          // renders a tap failure.
           setAttachLog(res.log);
+          setError("Attach failed — see log below");
           return invoke("stop_jvm_tap")
             .catch(swallow)
             .then(() => {

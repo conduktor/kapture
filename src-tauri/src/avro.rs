@@ -11,6 +11,7 @@
 //! the captured message so the inspector renders a JSON-ish view
 //! instead of hex.
 
+use apache_avro::reader::datum::GenericDatumReader;
 use apache_avro::types::Value as AvroValue;
 use apache_avro::Schema;
 use thiserror::Error;
@@ -32,7 +33,9 @@ pub fn parse_schema(raw: &str) -> Result<Schema, AvroError> {
 
 pub fn decode(schema: &Schema, payload: &[u8]) -> Result<DecodedValue, AvroError> {
     let mut cursor = std::io::Cursor::new(payload);
-    let value = apache_avro::from_avro_datum(schema, &mut cursor, None)
+    let value = GenericDatumReader::builder(schema)
+        .build()
+        .and_then(|reader| reader.read_value(&mut cursor))
         .map_err(|err| AvroError::BadDatum(err.to_string()))?;
     Ok(avro_value_to_decoded(&value))
 }
@@ -115,7 +118,8 @@ fn number_token<T: std::fmt::Display>(value: T) -> DecodedValue {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use apache_avro::{to_avro_datum, types::Record};
+    use apache_avro::types::Record;
+    use apache_avro::writer::datum::GenericDatumWriter;
 
     #[test]
     fn roundtrip_record() {
@@ -139,7 +143,11 @@ mod tests {
                 AvroValue::String("paid".into()),
             ]),
         );
-        let encoded = to_avro_datum(&schema, record).unwrap();
+        let encoded = GenericDatumWriter::builder(&schema)
+            .build()
+            .unwrap()
+            .write_value_to_vec(record)
+            .unwrap();
 
         let decoded = decode(&schema, &encoded).unwrap();
         match decoded {

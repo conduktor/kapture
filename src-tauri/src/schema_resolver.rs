@@ -50,7 +50,7 @@ pub struct SchemaResolvedPatch {
     pub payload: Option<DecodedValue>,
 }
 
-const FAIL_TTL: Duration = Duration::from_secs(300);
+const FAIL_TTL: Duration = Duration::from_mins(5);
 const FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 const FLUSH_LEN: usize = 64;
 const UNRESOLVED_KIND: &str = "UNRESOLVED";

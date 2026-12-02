@@ -4,6 +4,7 @@ version = "0.5.3"
 description = "Kapture — Wireshark for Kafka events"
 authors = ["Stephane Derosiaux"]
 edition = "2021"
+rust-version = "1.95"
 license = "Apache-2.0"
 repository = "https://github.com/conduktor/kapture"
 
@@ -44,10 +45,10 @@ pest = "2"
 pest_derive = "2"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-apache-avro = "0.21"
-lru = "0.18"
-dirs = "6"
-rmcp = { version = "1.7", features = [
+apache-avro = "0.23"
+lru = "0.19"
+dirs = "7"
+rmcp = { version = "3.12", features = [
   "server",
   "transport-streamable-http-server",
   "transport-streamable-http-server-session",
@@ -61,11 +62,10 @@ subtle = "2"
 sha2 = "0.11"
 hmac = "0.13"
 pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
-base64 = "0.22"
+base64 = "0.23"
 rand = "0.10"
 tokio-rustls = "0.26"
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
-rustls-pemfile = "2"
 webpki-roots = "1.0"
 rustix = { version = "1", features = ["time"] }
 

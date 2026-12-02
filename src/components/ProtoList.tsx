@@ -10,7 +10,7 @@ import {
   type ProtoFilter,
   type ProtoFilterChip,
 } from "../lib/protoFilter";
-import { useAutoFollow } from "../lib/useAutoFollow";
+import { useAutoFollow, type ListViewMemory } from "../lib/useAutoFollow";
 import { useFreshRows } from "../lib/useFreshRows";
 import { formatLocalTime } from "../lib/formatTimestamp";
 import { FilterableField } from "./FilterableField";
@@ -41,10 +41,16 @@ interface Props {
    *  (parent state). Threaded into each cell so the funnel stays
    *  visible + accent-pinned while its popover is up. */
   activeMenuKey: string | null;
+  /** Scroll position and follow latch, kept by the parent because this
+   *  list is unmounted while another tab is shown. */
+  viewMemory: ListViewMemory;
+  /** Held requests whose response was captured (`forwardedLateIds`). */
+  forwardedLate: ReadonlySet<string>;
 }
 
 interface RowProps {
   frames: ProtoFrame[];
+  forwardedLate: ReadonlySet<string>;
   selectedId: string | null;
   /** Id of the request/response pair partner of the selected frame. */
   pairedId: string | null;
@@ -73,6 +79,8 @@ export function ProtoList({
   decodedFor,
   onOpenFilterMenu,
   activeMenuKey,
+  viewMemory,
+  forwardedLate,
 }: Props): JSX.Element {
   // Apply the filter. Stable identity for `frames` ref keeps reconciliation
   // cheap across renders that don't change the predicates.
@@ -149,17 +157,34 @@ export function ProtoList({
   const focusSection = useCallback((): void => {
     sectionRef.current?.focus({ preventScroll: true });
   }, []);
+  const listRef = useRef<ListImperativeAPI | null>(null);
+  const indexOfFrame = useCallback(
+    (id: string): number => visibleFrames.findIndex((f) => f.id === id),
+    [visibleFrames],
+  );
+  const {
+    listProps: autoFollowListProps,
+    armUserInput,
+    markOwnSelection,
+  } = useAutoFollow(visibleFrames, listRef, {
+    memory: viewMemory,
+    rowHeight: ROW_HEIGHT,
+    selectedId,
+    indexOf: indexOfFrame,
+  });
   const onSelectRow = useCallback(
     (id: string): void => {
+      markOwnSelection(id);
       onSelect(id);
       focusSection();
     },
-    [onSelect, focusSection],
+    [onSelect, focusSection, markOwnSelection],
   );
   const freshIds = useFreshRows(visibleFrames, frameId);
   const rowProps = useMemo<RowProps>(
     () => ({
       frames: visibleFrames,
+      forwardedLate,
       selectedId,
       pairedId,
       onSelect: onSelectRow,
@@ -167,10 +192,17 @@ export function ProtoList({
       onOpenFilterMenu,
       activeMenuKey,
     }),
-    [visibleFrames, selectedId, pairedId, onSelectRow, freshIds, onOpenFilterMenu, activeMenuKey],
+    [
+      visibleFrames,
+      forwardedLate,
+      selectedId,
+      pairedId,
+      onSelectRow,
+      freshIds,
+      onOpenFilterMenu,
+      activeMenuKey,
+    ],
   );
-  const listRef = useRef<ListImperativeAPI | null>(null);
-  const { listProps: autoFollowListProps, armUserInput } = useAutoFollow(visibleFrames, listRef);
   const onKeyDown = useCallback(
     (event: KeyboardEvent<HTMLElement>) => {
       // Arrow keys are user-driven scrolls; arming here lets the
@@ -195,10 +227,11 @@ export function ProtoList({
       if (!nextFrame) {
         return;
       }
+      markOwnSelection(nextFrame.id);
       onSelect(nextFrame.id);
       listRef.current?.scrollToRow({ index: next, align: "auto" });
     },
-    [visibleFrames, selectedId, onSelect, armUserInput],
+    [visibleFrames, selectedId, onSelect, armUserInput, markOwnSelection],
   );
 
   const total = frames.length;
@@ -317,6 +350,7 @@ function ProtoRow({
   index,
   style,
   frames,
+  forwardedLate,
   selectedId,
   pairedId,
   onSelect,
@@ -339,10 +373,22 @@ function ProtoRow({
   const delta =
     prev !== undefined ? formatDelta(tsToMs(frame.timestamp) - tsToMs(prev.timestamp)) : null;
   const api = splitApiName(frame.apiName);
+  // `frameError` says upstream was unreachable when the request arrived,
+  // not what became of it: the proxy holds it and forwards it if upstream
+  // comes back. A captured response is the proof that it went out.
+  const held =
+    frame.frameError === undefined
+      ? null
+      : forwardedLate.has(frame.id)
+        ? { state: "late", label: `forwarded late — ${frame.frameError}` }
+        : {
+            state: "error",
+            label: `not forwarded on arrival, no response so far — ${frame.frameError}`,
+          };
   return (
     <div
       style={style}
-      className={`msglist__row${isSelected ? " is-selected" : ""}${isPaired ? " is-paired" : ""}${isFresh ? " msglist__row--fresh" : ""}${frame.frameError !== undefined ? " msglist__row--error" : ""}`}
+      className={`msglist__row${isSelected ? " is-selected" : ""}${isPaired ? " is-paired" : ""}${isFresh ? " msglist__row--fresh" : ""}${held !== null ? ` msglist__row--${held.state}` : ""}`}
       onClick={() => {
         onSelect(frame.id);
       }}
@@ -354,15 +400,11 @@ function ProtoRow({
       <span
         className="proto__col proto__col--dir"
         title={
-          frame.frameError !== undefined
-            ? `not forwarded — ${frame.frameError}`
-            : frame.direction === "send"
-              ? "request out"
-              : "response in"
+          held !== null ? held.label : frame.direction === "send" ? "request out" : "response in"
         }
       >
         <span className={`proto__dir--${frame.direction}`}>
-          {frame.frameError !== undefined ? "✗" : frame.direction === "send" ? "→" : "←"}
+          {held?.state === "error" ? "✗" : frame.direction === "send" ? "→" : "←"}
         </span>
       </span>
       <span className="proto__col proto__col--ts">
@@ -392,7 +434,10 @@ function ProtoRow({
       <FilterableField
         className="proto__col proto__col--broker"
         target={{
-          path: "connectionId",
+          // `conn` is the protocol DSL's keyword for the connection id
+          // (`protoFilter.ts`). Any other identifier is read as a path
+          // into the decoded body, which would match no frame.
+          path: "conn",
           literal: { kind: "number", value: String(frame.connectionId) },
         }}
         anchorId={frame.id}

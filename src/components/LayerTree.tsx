@@ -1,6 +1,11 @@
 import type { JSX, ReactNode } from "react";
 import type { DecodedValue, KafkaMessageDetail } from "../types";
-import { isValidPath, isValidPathSegment, type PrimitiveLiteral } from "../lib/filterExpr";
+import {
+  isNumberLiteral,
+  isValidPath,
+  isValidPathSegment,
+  type PrimitiveLiteral,
+} from "../lib/filterExpr";
 import { formatBytes } from "../lib/formatBytes";
 import type { FilterTarget } from "./FilterMenu";
 import { FilterableField } from "./FilterableField";
@@ -323,10 +328,13 @@ function DecodedNode({
   switch (value.kind) {
     case "primitive": {
       const literal: PrimitiveLiteral = { kind: value.type, value: value.value };
-      // null is not a first-class DSL literal; render the value but skip
-      // the filter affordance.
+      // null is not a first-class DSL literal, and neither is a number
+      // token the grammar cannot spell (`NaN`, `inf`); render the value
+      // but skip the filter affordance.
+      const expressible =
+        value.type !== "null" && (value.type !== "number" || isNumberLiteral(value.value));
       const target: FilterTarget | null =
-        value.type === "null" || !isValidPath(basePath) ? null : { path: basePath, literal };
+        expressible && isValidPath(basePath) ? { path: basePath, literal } : null;
       return (
         <FilterableField
           target={target}

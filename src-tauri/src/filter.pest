@@ -6,6 +6,7 @@
 //     topic
 //     envelope.partition | envelope.offset | envelope.timestamp
 //     envelope.key       | envelope.size
+//     envelope.topic_id  (KIP-516 UUID; absent on legacy wire formats)
 //     headers.<name>
 //     schema.name        | schema.id
 //     payload.<...>      (any nested JSON path; numeric segments index arrays)
@@ -20,8 +21,12 @@
 //     <  <=  >  >= numeric / string ordering
 //     in           membership in a literal list
 //
-// Literals: "double-quoted strings", numbers (-1.5, 42), `true` / `false`,
-// and parenthesised lists for `in`, e.g. (1, 2, "x").
+// Literals: "double-quoted strings", numbers (-1.5, 42, 1e-7), `true` /
+// `false`, and parenthesised lists for `in`, e.g. (1, 2, "x").
+//
+// Numbers take an optional exponent because the JSON decoder prints small
+// and large magnitudes that way (`1e-7`, `1e21`) and the UI copies a
+// rendered value into the filter as-is.
 //
 // Bare identifiers are evaluated as truthy (booleans, non-empty objects/arrays).
 // The bare tokens `true` and `false` are constants, not identifiers.
@@ -47,6 +52,9 @@ op         =  { "==" | "!=" | "=~" | "<=" | ">=" | "<" | ">" | "in" }
 literal    = _{ string | number | boolean | list }
 string     = ${ "\"" ~ string_inner ~ "\"" }
 string_inner = @{ ( "\\" ~ ANY | !("\"" | "\\") ~ ANY )* }
-number     = @{ "-"? ~ ASCII_DIGIT+ ~ ("." ~ ASCII_DIGIT+)? }
+number     = @{
+                "-"? ~ ASCII_DIGIT+ ~ ("." ~ ASCII_DIGIT+)?
+                ~ (^"e" ~ ("+" | "-")? ~ ASCII_DIGIT+)?
+            }
 boolean    =  { "true" | "false" }
 list       =  { "(" ~ literal ~ ("," ~ literal)* ~ ")" }

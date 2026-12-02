@@ -1,0 +1,4 @@
+# pnpm refuses to install until every dependency build script is decided.
+# protobufjs' postinstall only prints a version-scheme warning, so skip it.
+allowBuilds:
+  protobufjs: false

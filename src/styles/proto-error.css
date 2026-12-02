@@ -28,3 +28,12 @@
   min-width: 0;
   line-height: 1.5;
 }
+/* A held request that was forwarded after all: the outage happened, the
+ * request went through. Same banner, warning token instead of danger. */
+.frame-error--late {
+  background: color-mix(in srgb, var(--warning) 8%, var(--bg-elevated));
+  border-color: color-mix(in srgb, var(--warning) 40%, var(--border));
+}
+.frame-error--late .frame-error__icon {
+  background: var(--warning);
+}

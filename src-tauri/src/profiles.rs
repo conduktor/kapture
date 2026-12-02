@@ -5,6 +5,9 @@
 //! `app_config_dir`. Secrets (SASL password and TLS key password) live in a
 //! sibling `secrets.json` file with mode `0600` on Unix — same posture as
 //! `~/.aws/credentials`, `~/.config/gcloud/`, `~/.config/gh/`, and friends.
+//! The files are created with that mode (never widened then narrowed), the
+//! directory is `0700`, and files or a directory found with wider
+//! permissions are narrowed when the store opens.
 //!
 //! ### Why a file, not the OS keychain?
 //!
@@ -232,13 +235,17 @@ impl FileSecretStore {
     pub fn open(config_dir: &Path) -> Self {
         let path = config_dir.join(SECRETS_FILE);
         let inner = match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice::<SecretsFile>(&bytes).unwrap_or_else(|err| {
-                warn!(error = %err, "secrets.json malformed; starting empty");
-                SecretsFile {
-                    version: SECRETS_VERSION,
-                    entries: BTreeMap::new(),
-                }
-            }),
+            Ok(bytes) => {
+                #[cfg(unix)]
+                narrow_existing_file(&path);
+                serde_json::from_slice::<SecretsFile>(&bytes).unwrap_or_else(|err| {
+                    warn!(error = %err, "secrets.json malformed; starting empty");
+                    SecretsFile {
+                        version: SECRETS_VERSION,
+                        entries: BTreeMap::new(),
+                    }
+                })
+            }
             Err(err) if err.kind() == ErrorKind::NotFound => SecretsFile {
                 version: SECRETS_VERSION,
                 entries: BTreeMap::new(),
@@ -320,11 +327,8 @@ impl ProfileStore {
     /// Open (or create) the profiles store at `<config_dir>/profiles.json`,
     /// backed by a `FileSecretStore` at `<config_dir>/secrets.json`.
     pub fn open(config_dir: PathBuf) -> Result<Self, ProfileError> {
-        if let Err(err) = fs::create_dir_all(&config_dir) {
-            // create_dir_all returns Ok if it exists; an actual error
-            // here means we won't be able to read/write — surface it.
-            return Err(err.into());
-        }
+        // An error here means we won't be able to read/write — surface it.
+        private_dir(&config_dir)?;
         let secrets = FileSecretStore::open(&config_dir);
         Self::with_secret_store(config_dir, Box::new(secrets))
     }
@@ -336,15 +340,19 @@ impl ProfileStore {
     ) -> Result<Self, ProfileError> {
         let path = config_dir.join(PROFILES_FILE);
         let inner = match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|err| {
-                warn!(error = %err, "profiles.json malformed; starting empty");
-                ProfilesFile::default()
-            }),
+            Ok(bytes) => {
+                #[cfg(unix)]
+                narrow_existing_file(&path);
+                serde_json::from_slice(&bytes).unwrap_or_else(|err| {
+                    warn!(error = %err, "profiles.json malformed; starting empty");
+                    ProfilesFile::default()
+                })
+            }
             Err(err) if err.kind() == ErrorKind::NotFound => ProfilesFile::default(),
             Err(err) => return Err(err.into()),
         };
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            private_dir(parent)?;
         }
         Ok(Self {
             path,
@@ -521,10 +529,11 @@ const KEY_PROXY_SASL: &str = "proxy-sasl";
 /// destination *file* may exist; only existing *directories* would
 /// fail.
 ///
-/// We also `chmod 0600` the temp file on Unix before the swap so the
-/// final `profiles.json` is never world-readable, and `fsync` it so
-/// a crash between the rename and the next disk flush still leaves
-/// a fully-written file on disk.
+/// The temp file is one this call created (`replace_owner_only`), on
+/// Unix `0600` from the start, so neither it nor the final file is
+/// ever readable by another user, and it is `fsync`ed so a crash
+/// between the rename and the next disk flush still leaves a
+/// fully-written file on disk.
 fn write_atomic(path: &Path, file: &ProfilesFile) -> Result<(), ProfileError> {
     let bytes = serde_json::to_vec_pretty(file)?;
     write_atomic_bytes(path, &bytes)
@@ -537,25 +546,90 @@ fn write_secrets_atomic(path: &Path, file: &SecretsFile) -> Result<(), ProfileEr
 
 fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), ProfileError> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        private_dir(parent)?;
     }
     let tmp = path.with_extension("tmp");
     {
-        let mut handle = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)?;
+        let mut handle = replace_owner_only(&tmp)?;
         std::io::Write::write_all(&mut handle, bytes)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            handle.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
         handle.sync_all()?;
     }
     fs::rename(&tmp, path)?;
     Ok(())
+}
+
+/// Create the file that will hold a secret, and fail if anything is at
+/// `path` already.
+///
+/// `create_new` is `O_CREAT | O_EXCL`: it does not open an existing
+/// file, whose mode and whose descriptors held by other processes the
+/// secret would inherit, and it does not follow a link, dangling or
+/// not, to write where it points. On Unix the file is `0600` from the
+/// call that creates it, so there is no moment at which another user
+/// can open it. Windows relies on the per-user config directory ACLs.
+pub fn create_owner_only(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+/// [`create_owner_only`] after removing what is at `path`: the link
+/// itself if it is one, never what it points to. If something is put
+/// back in between, the creation fails and nothing is written.
+pub fn replace_owner_only(path: &Path) -> std::io::Result<fs::File> {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    create_owner_only(path)
+}
+
+/// Create the config directory (and any missing parent) for the
+/// current user only, and narrow one found with wider permissions.
+///
+/// Failing to narrow an existing directory is logged, not fatal: the
+/// files inside carry their own `0600`, and a filesystem that cannot
+/// express permissions must not keep the app from starting.
+pub fn private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)?;
+    #[cfg(unix)]
+    if let Err(err) = restrict_to_owner(dir, 0o700) {
+        warn!(dir = %dir.display(), error = %err, "could not restrict the config directory to its owner");
+    }
+    Ok(())
+}
+
+/// Set `path` to `mode` when group or others have any access to it.
+#[cfg(unix)]
+pub fn restrict_to_owner(path: &Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if fs::metadata(path)?.permissions().mode() & 0o077 != 0 {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    }
+    Ok(())
+}
+
+/// Narrow a profile or secrets file written by an earlier build,
+/// restored from a backup or copied by hand. Best effort: the next save
+/// replaces the file with one created `0600` anyway.
+#[cfg(unix)]
+fn narrow_existing_file(path: &Path) {
+    if let Err(err) = restrict_to_owner(path, 0o600) {
+        warn!(path = %path.display(), error = %err, "could not restrict the file to its owner");
+    }
 }
 
 /// Write or clear a single secret slot. The store impl decides how to
@@ -882,5 +956,210 @@ mod tests {
         let store = ProfileStore::open(dir.path().to_path_buf()).unwrap();
         let loaded = store.load("disk").unwrap();
         assert_eq!(loaded.upstream_sasl_password.as_deref(), Some("topsecret"));
+    }
+
+    // ── Secrets at rest ──────────────────────────────────────────────
+
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// A test that looks for `0600` at creation proves nothing under a
+    /// umask that masks group and others already. It says so rather
+    /// than pass.
+    #[cfg(unix)]
+    fn assert_the_umask_lets_a_wide_mode_show(dir: &Path) {
+        let control = dir.join("umask-control");
+        fs::write(&control, b"").unwrap();
+        assert_ne!(
+            mode_of(&control) & 0o077,
+            0,
+            "this process's umask hides group and other bits: \
+             a file created with no mode of its own would look private too"
+        );
+        fs::remove_file(&control).unwrap();
+    }
+
+    /// The file a secret goes into is private from the call that
+    /// creates it, not from a `chmod` that comes after the bytes.
+    #[cfg(unix)]
+    #[test]
+    fn secret_file_is_owner_only_before_anything_is_written() {
+        let dir = TempDir::new().unwrap();
+        assert_the_umask_lets_a_wide_mode_show(dir.path());
+        let path = dir.path().join("secret");
+
+        let file = create_owner_only(&path).unwrap();
+
+        assert_eq!(mode_of(&path), 0o600);
+        assert_eq!(file.metadata().unwrap().len(), 0);
+    }
+
+    /// `create_owner_only` never opens what is there already: not a
+    /// file, whose mode and open descriptors the secret would inherit,
+    /// and not a link, which it would follow.
+    #[cfg(unix)]
+    #[test]
+    fn secret_file_is_never_opened_over_something_that_exists() {
+        let dir = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let target = outside.path().join("target");
+        let absent = outside.path().join("absent");
+        fs::write(&target, b"kept").unwrap();
+        let existing = dir.path().join("existing");
+        fs::write(&existing, b"kept").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let dangling = dir.path().join("dangling");
+        std::os::unix::fs::symlink(&absent, &dangling).unwrap();
+
+        for path in [&existing, &link, &dangling] {
+            let refused = create_owner_only(path).map(drop);
+
+            assert_eq!(
+                refused.map_err(|err| err.kind()),
+                Err(ErrorKind::AlreadyExists),
+                "{}",
+                path.display()
+            );
+        }
+        assert_eq!(fs::read(&existing).unwrap(), b"kept");
+        assert_eq!(fs::read(&target).unwrap(), b"kept");
+        assert!(!absent.exists());
+    }
+
+    /// A `secrets.tmp` left behind with a wide mode keeps that mode
+    /// through `open`; it must be narrowed before a secret goes in.
+    #[cfg(unix)]
+    #[test]
+    fn stale_wide_secrets_tmp_does_not_widen_the_saved_file() {
+        let dir = TempDir::new().unwrap();
+        let tmp_path = dir.path().join("secrets.tmp");
+        fs::write(&tmp_path, b"stale").unwrap();
+        set_mode(&tmp_path, 0o644);
+
+        let store = FileSecretStore::open(dir.path());
+        store.set("prod", KEY_PROXY_SASL, "fixture-Passw0rd");
+
+        assert_eq!(mode_of(&dir.path().join(SECRETS_FILE)), 0o600);
+    }
+
+    /// A `secrets.tmp` left behind readable by others may be open in
+    /// another process already. The save must not write into that
+    /// file: a descriptor opened before reads the passwords after.
+    #[cfg(unix)]
+    #[test]
+    fn stale_secrets_tmp_is_replaced_not_reused() {
+        use std::io::Read;
+
+        let dir = TempDir::new().unwrap();
+        let tmp_path = dir.path().join("secrets.tmp");
+        fs::write(&tmp_path, b"stale").unwrap();
+        set_mode(&tmp_path, 0o644);
+        let mut opened_before = fs::File::open(&tmp_path).unwrap();
+
+        let store = FileSecretStore::open(dir.path());
+        store.set("prod", KEY_PROXY_SASL, "fixture-Passw0rd");
+
+        let mut seen = String::new();
+        opened_before.read_to_string(&mut seen).unwrap();
+        assert_eq!(
+            seen, "stale",
+            "a descriptor opened on the stale secrets.tmp reads what was saved"
+        );
+        let saved = fs::read_to_string(dir.path().join(SECRETS_FILE)).unwrap();
+        assert!(saved.contains("fixture-Passw0rd"));
+    }
+
+    /// A `secrets.tmp` that is a link must not send the passwords
+    /// where it points, whether that file exists or not.
+    #[cfg(unix)]
+    #[test]
+    fn secrets_tmp_left_as_a_link_is_not_followed() {
+        for target_exists in [true, false] {
+            let dir = TempDir::new().unwrap();
+            let outside = TempDir::new().unwrap();
+            let target = outside.path().join("readable-by-all");
+            if target_exists {
+                fs::write(&target, b"untouched").unwrap();
+                set_mode(&target, 0o644);
+            }
+            std::os::unix::fs::symlink(&target, dir.path().join("secrets.tmp")).unwrap();
+
+            let store = FileSecretStore::open(dir.path());
+            store.set("prod", KEY_PROXY_SASL, "fixture-Passw0rd");
+
+            if target_exists {
+                assert_eq!(
+                    fs::read(&target).unwrap(),
+                    b"untouched",
+                    "the passwords were written through the link"
+                );
+                assert_eq!(mode_of(&target), 0o644);
+            } else {
+                assert!(
+                    !target.exists(),
+                    "the passwords were written where the link pointed"
+                );
+            }
+            let saved = dir.path().join(SECRETS_FILE);
+            assert!(fs::symlink_metadata(&saved).unwrap().file_type().is_file());
+            assert!(fs::read_to_string(&saved)
+                .unwrap()
+                .contains("fixture-Passw0rd"));
+            assert_eq!(mode_of(&saved), 0o600);
+        }
+    }
+
+    /// Files written by an earlier build, restored from a backup or
+    /// copied by hand may be readable by others.
+    #[cfg(unix)]
+    #[test]
+    fn existing_files_with_lax_permissions_are_tightened_on_open() {
+        let dir = TempDir::new().unwrap();
+        let secrets_path = dir.path().join(SECRETS_FILE);
+        let profiles_path = dir.path().join(PROFILES_FILE);
+        fs::write(
+            &secrets_path,
+            br#"{"version":1,"entries":{"prod::proxy-sasl":"fixture-Passw0rd"}}"#,
+        )
+        .unwrap();
+        fs::write(&profiles_path, br#"{"profiles":{}}"#).unwrap();
+        set_mode(&secrets_path, 0o644);
+        set_mode(&profiles_path, 0o644);
+
+        let store = ProfileStore::open(dir.path().to_path_buf()).unwrap();
+
+        assert_eq!(mode_of(&secrets_path), 0o600);
+        assert_eq!(mode_of(&profiles_path), 0o600);
+        // Tightened, not discarded.
+        assert_eq!(
+            store.secrets.get("prod", KEY_PROXY_SASL).as_deref(),
+            Some("fixture-Passw0rd")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_dir_is_private_whether_created_or_found() {
+        let root = TempDir::new().unwrap();
+
+        let created = root.path().join("fresh").join("io.kapture.app");
+        ProfileStore::open(created.clone()).unwrap();
+        assert_eq!(mode_of(&created), 0o700);
+
+        let found = root.path().join("existing");
+        fs::create_dir(&found).unwrap();
+        set_mode(&found, 0o755);
+        ProfileStore::open(found.clone()).unwrap();
+        assert_eq!(mode_of(&found), 0o700);
     }
 }

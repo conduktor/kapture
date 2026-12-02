@@ -13,7 +13,7 @@ import { ConnectionDialog } from "./components/ConnectionDialog";
 import { ModePickerDialog } from "./components/ModePickerDialog";
 import { TapDialog } from "./components/TapDialog";
 import { EbpfTapDialog } from "./components/EbpfTapDialog";
-import { buildProxyHandlers, buildTapHandlers } from "./lib/captureLifecycle";
+import { buildProxyHandlers, buildTapHandlers, type ConnectFlow } from "./lib/captureLifecycle";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { FilterMenu, type FilterTarget } from "./components/FilterMenu";
 import { activeMenuKeyFor, type MenuState } from "./lib/filterMenuState";
@@ -49,7 +49,9 @@ import type {
 } from "./types";
 import { useSchemaResolvedListener } from "./lib/useSchemaResolvedListener";
 import { useDecodedCache } from "./lib/useDecodedCache";
+import { createListViewMemory } from "./lib/useAutoFollow";
 import { readSplit } from "./lib/readSplit";
+import { forwardedLateIds } from "./lib/heldFrames";
 
 const DEFAULT_UPSTREAM = "localhost:19092";
 const UI_MAX_MESSAGES = 5_000;
@@ -86,6 +88,9 @@ function App(): JSX.Element {
   const [messages, setMessages] = useState<KafkaMessage[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [connection, setConnection] = useState<ConnectionState>(INITIAL_CONNECTION);
+  // Which entry point started the connect attempt that `connection.status`
+  // reports on. Only a proxy attempt may open the proxy dialog.
+  const [connectFlow, setConnectFlow] = useState<ConnectFlow>("proxy");
   const [stats, setStats] = useState<CaptureStats>(INITIAL_STATS);
   // Manual UI freeze. Backend keeps capturing; we just stop
   // appending to the visible lists. Distinct from Stop, which tears
@@ -115,6 +120,7 @@ function App(): JSX.Element {
           try {
             const snap = await invoke<KafkaMessage[]>("snapshot");
             messagesRef.current = snap.slice(-UI_MAX_MESSAGES);
+            snapshotIdsRef.current = new Set(snap.map((m) => m.id));
             setMessages(messagesRef.current);
           } catch (err) {
             console.warn("resume snapshot failed", err);
@@ -190,6 +196,9 @@ function App(): JSX.Element {
     protoFrames,
     hasBodyTouchingPredicate(protoFilter),
   );
+  // One pass over the frames tells both the list rows and the detail
+  // banner which held requests were forwarded after all.
+  const forwardedLate = useMemo(() => forwardedLateIds(protoFrames), [protoFrames]);
   // Pane splits, expressed as fr ratios. Messages tab is stacked
   // top-to-bottom (two vertical splits between MessageList/LayerTree and
   // LayerTree/HexDump). Protocol tab is side-by-side (one horizontal
@@ -230,12 +239,28 @@ function App(): JSX.Element {
       /* ignore */
     }
   }, [msgDetailSplit]);
+  // Each list is unmounted while another tab is shown. Its scroll
+  // position and follow latch live here so coming back to the tab puts
+  // the list where the user left it.
+  const [messageListView] = useState(createListViewMemory);
+  const [protoListView] = useState(createListViewMemory);
   const panesRef = useRef<HTMLDivElement | null>(null);
   const messagesRef = useRef<KafkaMessage[]>([]);
+  // Ids of the last snapshot applied to the list. A record reaches the
+  // list twice over: in a snapshot of the ring, and in its own
+  // `kapture:messages` event. It enters the ring before that event is
+  // emitted (the backend batcher flushes every 50 ms), and a received
+  // event then waits for an animation frame, so a snapshot can already
+  // hold a record whose live copy is still on its way. The frame flush
+  // drops those copies; appending them listed the record twice.
+  const snapshotIdsRef = useRef<ReadonlySet<string>>(new Set());
   // Monotonic generation. Each filter change bumps it; only the latest
   // generation is allowed to commit set_filter / snapshot results, so a
   // slow backend round-trip from a stale filter can't overwrite the UI.
   const filterGenRef = useRef(0);
+  // The filter the visible Messages list was last queried under. Lets the
+  // sync below tell "the filter changed" from "only the status changed".
+  const listFilterRef = useRef("");
 
   // Subscribe to live events while connected.
   //
@@ -259,7 +284,11 @@ function App(): JSX.Element {
       if (cancelled || pending.length === 0) {
         return;
       }
-      const drained = pending.splice(0, pending.length);
+      const snapshotIds = snapshotIdsRef.current;
+      const drained = pending.splice(0, pending.length).filter((m) => !snapshotIds.has(m.id));
+      if (drained.length === 0) {
+        return;
+      }
       const next = messagesRef.current.concat(drained);
       if (next.length > UI_MAX_MESSAGES) {
         next.splice(0, next.length - UI_MAX_MESSAGES);
@@ -409,34 +438,34 @@ function App(): JSX.Element {
   // Fetch the selected frame's full payload (hex + decoded body) lazily.
   // The list poll above only carries summaries to keep IPC small; the
   // heavy fields land here, scoped to one frame at a time.
-  // useRef-based cancellation flag — strict TS would otherwise narrow a
-  // closed-over `let cancelled = false` to always-false inside the
-  // async closure.
-  const detailCancelRef = useRef(false);
+  // Each run of the effect owns its cancellation flag (same holder as
+  // `useDecodedCache`). A flag shared across runs gets re-armed by the
+  // next selection, which lets a slower response for the previous frame
+  // land afterwards and replace the newer detail.
   useEffect(() => {
     if (selectedFrameId === null) {
       return;
     }
-    detailCancelRef.current = false;
+    const state = { cancelled: false };
     const id = selectedFrameId;
     void (async () => {
       try {
         const detail = await invoke<ProtoFrameDetail | null>("proto_frame_detail", { id });
-        if (!detailCancelRef.current) {
+        if (!state.cancelled) {
           setSelectedFrameDetail(detail);
           if (detail?.decodedJson !== undefined && detail.decodedJson !== null) {
             putDecodedCache(detail.id, detail.decodedJson);
           }
         }
       } catch (err) {
-        if (!detailCancelRef.current) {
+        if (!state.cancelled) {
           console.warn("proto_frame_detail failed", err);
           setSelectedFrameDetail(null);
         }
       }
     })();
     return () => {
-      detailCancelRef.current = true;
+      state.cancelled = true;
     };
   }, [selectedFrameId, putDecodedCache]);
 
@@ -453,7 +482,18 @@ function App(): JSX.Element {
             return;
           }
           setFilterError(null);
-          if (connection.status !== "connected") {
+          // The ring outlives the capture: after Stop it still holds the
+          // session (only the next start clears it), so a filter change
+          // must re-query it. Skip only while a start is in flight or has
+          // just failed: the ring is being reset and the list was cleared
+          // on purpose.
+          if (connection.status === "connecting" || connection.status === "error") {
+            return;
+          }
+          // This sync also runs when only the status changed (Stop). A
+          // paused view is frozen on purpose: a new filter may replace it,
+          // the capture stopping underneath it may not.
+          if (pausedRef.current && filter === listFilterRef.current) {
             return;
           }
           // Capture any live messages that arrived before snapshot is
@@ -481,7 +521,9 @@ function App(): JSX.Element {
           const extras = arrivedDuring.filter((m) => !seen.has(m.id));
           const merged = snap.concat(extras).slice(-UI_MAX_MESSAGES);
           messagesRef.current = merged;
+          snapshotIdsRef.current = seen;
           setMessages(merged);
+          listFilterRef.current = filter;
         } catch (err) {
           if (myGen !== filterGenRef.current) {
             return;
@@ -512,32 +554,34 @@ function App(): JSX.Element {
   useEffect(() => {
     selectedDetailRef.current = selectedDetail;
   }, [selectedDetail]);
-  const messageDetailCancelRef = useRef(false);
   useEffect(() => {
     if (selectedId === null) {
       // eslint-disable-next-line react-hooks/set-state-in-effect -- intentional: clear stale detail on deselection
       setSelectedDetail(null);
       return;
     }
-    messageDetailCancelRef.current = false;
+    // Per-run holder, as for the frame detail above. `inspect_message_by_id`
+    // is async on the backend and may wait on the schema registry, so two
+    // selections in a row can answer out of order.
+    const state = { cancelled: false };
     const id = selectedId;
     void (async () => {
       try {
         const detail = await invoke<KafkaMessageDetail | null>("inspect_message_by_id", {
           id,
         });
-        if (!messageDetailCancelRef.current) {
+        if (!state.cancelled) {
           setSelectedDetail(detail);
         }
       } catch (err) {
-        if (!messageDetailCancelRef.current) {
+        if (!state.cancelled) {
           console.warn("inspect_message_by_id failed", err);
           setSelectedDetail(null);
         }
       }
     })();
     return () => {
-      messageDetailCancelRef.current = true;
+      state.cancelled = true;
     };
   }, [selectedId]);
 
@@ -549,6 +593,21 @@ function App(): JSX.Element {
     selectedDetailRef,
     setSelectedDetail,
   });
+
+  // A pause, and a list parked away from the tail, belong to the capture
+  // they were set on. They survive Stop, so the frozen view stays
+  // inspectable, and end here: a new capture always starts live. Resetting
+  // at Stop instead would drop the frozen view the user stopped to read.
+  const startLive = (): void => {
+    if (paused) {
+      void invoke("set_capture_paused", { paused: false }).catch((err: unknown) => {
+        console.warn("set_capture_paused failed", err);
+      });
+      setPaused(false);
+    }
+    messageListView.write({ following: true });
+    protoListView.write({ following: true });
+  };
 
   // Proxy lifecycle: ConnectionDialog drives `start_proxy` and pushes the
   // result back via these callbacks. The dialog is the only entry point
@@ -565,7 +624,9 @@ function App(): JSX.Element {
     setSelectedId,
     setStats,
     setConnection,
+    setConnectFlow,
     setEditing,
+    startLive,
     initialStats: INITIAL_STATS,
   });
   /* eslint-enable react-hooks/immutability, react-hooks/refs */
@@ -612,7 +673,9 @@ function App(): JSX.Element {
     setSelectedId,
     setStats,
     setConnection,
+    setConnectFlow,
     setTapDialogOpen,
+    startLive,
     initialStats: INITIAL_STATS,
   });
   /* eslint-enable react-hooks/immutability, react-hooks/refs */
@@ -679,8 +742,12 @@ function App(): JSX.Element {
   };
 
   // Dialog is visible whenever the user is editing OR we're in the middle
-  // of a connect attempt. Cancel always returns to the workspace.
-  const showDialog = editing || connection.status === "connecting" || connection.status === "error";
+  // of a proxy connect attempt. Cancel always returns to the workspace.
+  // A tap attempt goes through the same statuses but has its own dialog.
+  const showDialog =
+    editing ||
+    (connectFlow === "proxy" &&
+      (connection.status === "connecting" || connection.status === "error"));
   const isEditing = editing && connection.status === "connected";
   const initialPrefill = isEditing
     ? { upstream: connection.upstream ?? DEFAULT_UPSTREAM }
@@ -912,6 +979,7 @@ function App(): JSX.Element {
                 onSelect={setSelectedId}
                 onOpenFilterMenu={openFilterMenu}
                 activeMenuKey={activeMenuKeyFor(menu, "messages")}
+                viewMemory={messageListView}
               />
               <Splitter
                 orientation="horizontal"
@@ -954,6 +1022,8 @@ function App(): JSX.Element {
                 decodedFor={decodedFor}
                 onOpenFilterMenu={openProtoFilterMenu}
                 activeMenuKey={activeMenuKeyFor(menu, "protocol")}
+                viewMemory={protoListView}
+                forwardedLate={forwardedLate}
               />
               <Splitter
                 orientation="horizontal"
@@ -968,6 +1038,7 @@ function App(): JSX.Element {
                   // during the brief window before the new fetch lands.
                   selectedFrameDetail?.id === selectedFrameId ? selectedFrameDetail : null
                 }
+                forwardedLate={selectedFrameId !== null && forwardedLate.has(selectedFrameId)}
                 onAddDecodedFilter={onAddDecodedFilter}
               />
             </div>

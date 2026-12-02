@@ -1,7 +1,8 @@
 name: CI
 
 # Runs on every push and PR. Mirrors the local `pnpm check` umbrella:
-# typecheck + eslint + prettier + vitest + cargo fmt + cargo clippy + cargo test.
+# typecheck + eslint + prettier + vitest + Tauri version check + cargo fmt +
+# cargo clippy + cargo test.
 # Splits frontend and Rust into parallel jobs so a clippy warning doesn't
 # wait on a typecheck failure (and vice-versa).
 
@@ -28,12 +29,11 @@ jobs:
 
       - uses: pnpm/action-setup@v6
         with:
-          version: 9.15.9
           run_install: false
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 22
           cache: pnpm
 
       - run: pnpm install --frozen-lockfile
@@ -42,6 +42,39 @@ jobs:
       - run: pnpm lint
       - run: pnpm format:check
       - run: pnpm test
+      - run: pnpm check:tauri-versions
+
+  frontend-build:
+    name: Frontend build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-latest]
+    # The frontend job above only runs on Linux, and release.yml installs
+    # and builds the frontend on macOS and Windows at tag time only. pnpm
+    # installs a different native binary per OS for the bundler behind
+    # Vite, so a dependency bump can pass on Linux and still break the
+    # release build. Installing and running `pnpm build` on both systems
+    # catches that on every push/PR, and exercises the pinned pnpm there
+    # too. Typecheck, lint and tests stay in the frontend job: they don't
+    # depend on the OS.
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+        with:
+          run_install: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - run: pnpm build
 
   rust:
     name: Rust (fmt + clippy + test)
@@ -279,7 +312,7 @@ jobs:
             patchelf
 
       - name: Set up target JDK
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: ${{ matrix.java }}
