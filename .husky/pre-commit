@@ -6,7 +6,7 @@ set -e
 pnpm exec lint-staged
 
 # Frontend: full TypeScript type check (cheap, catches cross-file issues)
-pnpm exec tsc --noEmit
+pnpm typecheck
 
 # Backend: rustfmt + clippy on the kapture crate ONLY. We use -p
 # kapture (not --all) because the vendored kafka-protocol-rs fork at

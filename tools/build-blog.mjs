@@ -1,8 +1,9 @@
 #!/usr/bin/env node
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { marked } from "marked";
+import { format, resolveConfig } from "prettier";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = dirname(here);
@@ -675,7 +676,7 @@ ${items}
 
 // ---------- main ----------
 
-function main() {
+function loadPosts() {
   const filenames = readdirSync(BLOG_DIR)
     .filter((f) => f.endsWith(".md"))
     .sort();
@@ -686,23 +687,39 @@ function main() {
     return { filename, meta, body };
   });
 
-  const posts = raw.map((p) => {
+  return raw.map((p) => {
     const processedBody = preprocess(p.body, raw);
     const readingMin = readingMinutes(processedBody);
     return { ...p, processedBody, readingMin };
   });
+}
 
-  for (const post of posts) {
-    const dir = join(BLOG_DIR, post.meta.slug);
-    const out = join(dir, "index.html");
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(out, renderPostPage(post, posts));
-    console.log(`  → ${out}`);
+// `pnpm format:check` covers the generated pages, so they are produced already
+// formatted: a rebuild then leaves a clean tree.
+async function formatted(path, html) {
+  const options = await resolveConfig(path, { editorconfig: true });
+  return { path, html: await format(html, { ...options, filepath: path }) };
+}
+
+// Every generated page with its final content. build-blog.test.mjs compares
+// them with the committed files, so a stale page fails `pnpm test`.
+export async function renderPages(posts = loadPosts()) {
+  return Promise.all([
+    ...posts.map((post) =>
+      formatted(join(BLOG_DIR, post.meta.slug, "index.html"), renderPostPage(post, posts)),
+    ),
+    formatted(join(BLOG_DIR, "index.html"), renderIndexPage(posts)),
+  ]);
+}
+
+async function main() {
+  const posts = loadPosts();
+
+  for (const { path, html } of await renderPages(posts)) {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, html);
+    console.log(`  → ${path}`);
   }
-
-  const indexPath = join(BLOG_DIR, "index.html");
-  writeFileSync(indexPath, renderIndexPage(posts));
-  console.log(`  → ${indexPath}`);
 
   // sitemap entries
   const sitemapEntries = posts
@@ -717,4 +734,7 @@ function main() {
   console.log("\nSitemap additions:\n" + sitemapEntries);
 }
 
-main();
+// Importing this module must not rewrite docs/: only a direct run does.
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  await main();
+}

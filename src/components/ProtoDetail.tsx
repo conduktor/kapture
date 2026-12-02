@@ -21,10 +21,14 @@ const EAGER_COMPOUND_CHILDREN = 32;
 
 interface Props {
   frame: ProtoFrameDetail | null;
+  /** The frame carries `frameError` and its response was captured: it was
+   *  held, then forwarded (see `forwardedLateIds`). Only the caller, who
+   *  holds the frame list, can tell. */
+  forwardedLate: boolean;
   onAddDecodedFilter?: AddDecodedFn;
 }
 
-export function ProtoDetail({ frame, onAddDecodedFilter }: Props): JSX.Element {
+export function ProtoDetail({ frame, forwardedLate, onAddDecodedFilter }: Props): JSX.Element {
   if (!frame) {
     return (
       <section className="layers layers--empty" aria-label="Frame detail">
@@ -34,21 +38,38 @@ export function ProtoDetail({ frame, onAddDecodedFilter }: Props): JSX.Element {
   }
   const hexRowCount = Math.ceil(frame.payloadHex.length / (PROTO_BYTES_PER_ROW * 2));
   const decoded = frame.decodedJson;
-  const frameClipboard = buildFrameClipboard(frame);
+  const frameClipboard = buildFrameClipboard(frame, forwardedLate);
   return (
     <section className="layers" aria-label="Frame detail">
-      {frame.frameError !== undefined ? (
+      {/* `frameError` only says upstream was unreachable when the request
+          arrived. The proxy holds the request and forwards it if upstream
+          comes back, so each text states what the captured frames show
+          and no more. */}
+      {frame.frameError === undefined ? null : forwardedLate ? (
+        <div className="frame-error frame-error--late" role="status" aria-live="polite">
+          <span className="frame-error__icon" aria-hidden="true">
+            !
+          </span>
+          <span className="frame-error__text">
+            <strong>Forwarded late.</strong> {frame.frameError}. The upstream broker was unreachable
+            when this request arrived. Kapture held it and forwarded it once upstream came back; its
+            response was captured on the same connection and correlation id.
+          </span>
+        </div>
+      ) : (
         <div className="frame-error" role="status" aria-live="polite">
           <span className="frame-error__icon" aria-hidden="true">
             ✗
           </span>
           <span className="frame-error__text">
-            <strong>Not forwarded.</strong> {frame.frameError}. Kapture decoded the request from the
-            client side but the upstream broker was unreachable; the client got no response and will
-            likely retry.
+            <strong>Not forwarded on arrival.</strong> {frame.frameError}. The upstream broker was
+            unreachable when this request arrived, and no response to it has been captured so far.
+            Kapture holds the request and forwards it if upstream comes back while the client is
+            still connected; until then the client has no response and will likely time out or
+            retry.
           </span>
         </div>
-      ) : null}
+      )}
       <details className="layer" open>
         <summary className="layer__title">
           <span className="layer__title-text">frame</span>
@@ -83,6 +104,10 @@ export function ProtoDetail({ frame, onAddDecodedFilter }: Props): JSX.Element {
       </details>
       {decoded !== undefined && decoded !== null ? (
         <DecodedTree
+          // Each node decides once, on mount, whether it is small enough
+          // to render open. Without a key per frame the nodes of the
+          // previous frame are reused and keep its decision.
+          key={frame.id}
           decoded={decoded}
           apiName={frame.apiName}
           clipboardText={() => JSON.stringify(decoded, null, 2)}
@@ -122,10 +147,14 @@ export function ProtoDetail({ frame, onAddDecodedFilter }: Props): JSX.Element {
  *  Slack thread / GitHub issue without losing context. Mirrors the
  *  rows shown in the `frame` layer so the recipient sees the same
  *  fields in the same order. */
-function buildFrameClipboard(frame: ProtoFrameDetail): string {
+function buildFrameClipboard(frame: ProtoFrameDetail, forwardedLate: boolean): string {
   const lines: string[] = [];
   if (frame.frameError !== undefined) {
-    lines.push(`error: ${frame.frameError} (request was not forwarded; client got no response)`);
+    lines.push(
+      forwardedLate
+        ? `error: ${frame.frameError} (upstream unreachable when the request arrived; forwarded late, response captured)`
+        : `error: ${frame.frameError} (not forwarded on arrival; no response captured so far)`,
+    );
   }
   lines.push(`direction: ${frame.direction}`);
   lines.push(`api: ${frame.apiName} (${String(frame.apiKey)})`);

@@ -23,7 +23,8 @@ interface Props {
   /** Open the Snippets modal. Button is only rendered when connected. */
   onOpenSnippets: () => void;
   /** Open the MCP integration modal. Always available — surfaces the
-   * local MCP URL + bearer token regardless of proxy state. */
+   * local MCP URL + bearer token regardless of proxy state, or why
+   * the MCP server is not running. */
   onOpenMcp: () => void;
   /** UI-paused = ring buffer keeps capturing, but Messages and
    *  Protocol lists stop refreshing so the user can investigate

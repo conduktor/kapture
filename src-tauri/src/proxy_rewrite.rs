@@ -2,19 +2,22 @@
 //! so a client routing on those addresses comes back through Kapture
 //! instead of bypassing us.
 //!
-//! Five verbs need rewriting:
+//! Seven verbs need rewriting:
 //!   - `MetadataResponse`        (api key 3)
 //!   - `FindCoordinatorResponse` (api key 10)
 //!   - `DescribeClusterResponse` (api key 60)
 //!   - `ProduceResponse` v10+    (api key 0,  KIP-951 `node_endpoints[]`)
 //!   - `FetchResponse`   v16+    (api key 1,  KIP-951 `node_endpoints[]`)
+//!   - `ShareFetchResponse`       (api key 78, KIP-932 `node_endpoints[]`)
+//!   - `ShareAcknowledgeResponse` (api key 79, KIP-932 `node_endpoints[]`)
 //!
 //! Produce/Fetch in v10+/v16+ embed an optional `node_endpoints[]`
 //! array carrying redirect targets (follower fetch, tiered storage,
 //! leader moves). Without rewriting those, modern Java clients —
 //! Kafka Streams in particular — reconnect DIRECTLY to the upstream
 //! broker advertised in the redirect, silently bypassing the proxy
-//! for that partition's traffic.
+//! for that partition's traffic. Share-group responses carry the same
+//! array for the same purpose.
 //!
 //! All other responses are forwarded verbatim — they reference
 //! brokers by `node_id` only and the client resolves the address
@@ -25,9 +28,9 @@
 use bytes::{Bytes, BytesMut};
 use kafka_protocol::messages::{
     ApiKey, DescribeClusterResponse, FetchResponse, FindCoordinatorResponse, MetadataResponse,
-    ProduceResponse, ResponseHeader,
+    ProduceResponse, ResponseHeader, ShareAcknowledgeResponse, ShareFetchResponse,
 };
-use kafka_protocol::protocol::{Decodable, Encodable, StrBytes};
+use kafka_protocol::protocol::{Decodable, Encodable, Message, StrBytes};
 
 use crate::proxy_provisioner::BrokerProvisioner;
 use crate::proxy_topic_ids::TopicIdMap;
@@ -46,10 +49,13 @@ use crate::proxy_topic_ids::TopicIdMap;
 /// `Ok(None)` if the API doesn't need rewriting or the buffer was
 /// untouched, `Err(_)` on decode/encode failure (caller logs and
 /// forwards verbatim — never silently drop frames).
-pub async fn rewrite_response(
+///
+/// `frame` is the pump's own buffer: every response is decoded from it
+/// without being copied first (`decode_shared`).
+pub async fn rewrite_response_bytes(
     api_key: i16,
     api_version: i16,
-    frame: &[u8],
+    frame: &Bytes,
     provisioner: &dyn BrokerProvisioner,
     topic_ids: &TopicIdMap,
 ) -> Result<Option<Bytes>, RewriteError> {
@@ -73,8 +79,54 @@ pub async fn rewrite_response(
             rewrite_produce(api_version, frame, provisioner).await
         }
         ApiKey::Fetch if api_version >= 16 => rewrite_fetch(api_version, frame, provisioner).await,
+        // KIP-932 share groups: both responses carry `node_endpoints[]`
+        // in every version, with the meaning it has on Fetch. A version
+        // the vendored crate does not decode is left to the catch-all:
+        // it could only fail here, on every response.
+        ApiKey::ShareFetch if decodes::<ShareFetchResponse>(api_version) => {
+            rewrite_share_fetch(api_version, frame, provisioner).await
+        }
+        ApiKey::ShareAcknowledge if decodes::<ShareAcknowledgeResponse>(api_version) => {
+            rewrite_share_acknowledge(api_version, frame, provisioner).await
+        }
         _ => Ok(None),
     }
+}
+
+/// [`rewrite_response_bytes`] for a frame held as a slice.
+#[cfg(test)]
+pub async fn rewrite_response(
+    api_key: i16,
+    api_version: i16,
+    frame: &[u8],
+    provisioner: &dyn BrokerProvisioner,
+    topic_ids: &TopicIdMap,
+) -> Result<Option<Bytes>, RewriteError> {
+    let frame = Bytes::copy_from_slice(frame);
+    rewrite_response_bytes(api_key, api_version, &frame, provisioner, topic_ids).await
+}
+
+/// Whether the vendored crate decodes `T` at `version`.
+fn decodes<T: Message>(version: i16) -> bool {
+    (T::VERSIONS.min..=T::VERSIONS.max).contains(&version)
+}
+
+/// Decode the header and body of a response out of the pump's buffer.
+/// `frame.clone()` shares that buffer: the byte fields of the result,
+/// record sets above all, are slices of it. Nothing of the response is
+/// copied to find out that it carries no endpoint, the usual case.
+fn decode_shared<T: Decodable>(
+    api: ApiKey,
+    version: i16,
+    frame: &Bytes,
+    what: &str,
+) -> Result<(ResponseHeader, T), RewriteError> {
+    let mut buf = frame.clone();
+    let header = ResponseHeader::decode(&mut buf, api.response_header_version(version))
+        .map_err(|e| RewriteError::Decode(format!("{what} header: {e}")))?;
+    let body = T::decode(&mut buf, version)
+        .map_err(|e| RewriteError::Decode(format!("{what} body: {e}")))?;
+    Ok((header, body))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -93,16 +145,12 @@ pub enum RewriteError {
 
 async fn rewrite_metadata(
     version: i16,
-    frame: &[u8],
+    frame: &Bytes,
     provisioner: &dyn BrokerProvisioner,
     topic_ids: &TopicIdMap,
 ) -> Result<Option<Bytes>, RewriteError> {
-    let mut buf = Bytes::copy_from_slice(frame);
-    let header_version = ApiKey::Metadata.response_header_version(version);
-    let header = ResponseHeader::decode(&mut buf, header_version)
-        .map_err(|e| RewriteError::Decode(format!("metadata header: {e}")))?;
-    let mut resp = MetadataResponse::decode(&mut buf, version)
-        .map_err(|e| RewriteError::Decode(format!("metadata body: {e}")))?;
+    let (header, mut resp): (_, MetadataResponse) =
+        decode_shared(ApiKey::Metadata, version, frame, "metadata")?;
 
     // Stash any (topic_id, name) pairs for later Fetch v13+ resolution.
     // Pre-v10 Metadata leaves topic_id at Uuid::nil() and TopicIdMap::record
@@ -138,15 +186,11 @@ async fn rewrite_metadata(
 
 async fn rewrite_find_coordinator(
     version: i16,
-    frame: &[u8],
+    frame: &Bytes,
     provisioner: &dyn BrokerProvisioner,
 ) -> Result<Option<Bytes>, RewriteError> {
-    let mut buf = Bytes::copy_from_slice(frame);
-    let header_version = ApiKey::FindCoordinator.response_header_version(version);
-    let header = ResponseHeader::decode(&mut buf, header_version)
-        .map_err(|e| RewriteError::Decode(format!("find_coord header: {e}")))?;
-    let mut resp = FindCoordinatorResponse::decode(&mut buf, version)
-        .map_err(|e| RewriteError::Decode(format!("find_coord body: {e}")))?;
+    let (header, mut resp): (_, FindCoordinatorResponse) =
+        decode_shared(ApiKey::FindCoordinator, version, frame, "find_coord")?;
 
     if version <= 3 {
         // Single coordinator at top level.
@@ -200,15 +244,11 @@ async fn rewrite_find_coordinator(
 /// (no decode round-trip cost).
 async fn rewrite_produce(
     version: i16,
-    frame: &[u8],
+    frame: &Bytes,
     provisioner: &dyn BrokerProvisioner,
 ) -> Result<Option<Bytes>, RewriteError> {
-    let mut buf = Bytes::copy_from_slice(frame);
-    let header_version = ApiKey::Produce.response_header_version(version);
-    let header = ResponseHeader::decode(&mut buf, header_version)
-        .map_err(|e| RewriteError::Decode(format!("produce header: {e}")))?;
-    let mut resp = ProduceResponse::decode(&mut buf, version)
-        .map_err(|e| RewriteError::Decode(format!("produce body: {e}")))?;
+    let (header, mut resp): (_, ProduceResponse) =
+        decode_shared(ApiKey::Produce, version, frame, "produce")?;
     if resp.node_endpoints.is_empty() {
         return Ok(None);
     }
@@ -239,15 +279,11 @@ async fn rewrite_produce(
 /// `kafka-protocol` crate, so re-encoding is cheap.
 async fn rewrite_fetch(
     version: i16,
-    frame: &[u8],
+    frame: &Bytes,
     provisioner: &dyn BrokerProvisioner,
 ) -> Result<Option<Bytes>, RewriteError> {
-    let mut buf = Bytes::copy_from_slice(frame);
-    let header_version = ApiKey::Fetch.response_header_version(version);
-    let header = ResponseHeader::decode(&mut buf, header_version)
-        .map_err(|e| RewriteError::Decode(format!("fetch header: {e}")))?;
-    let mut resp = FetchResponse::decode(&mut buf, version)
-        .map_err(|e| RewriteError::Decode(format!("fetch body: {e}")))?;
+    let (header, mut resp): (_, FetchResponse) =
+        decode_shared(ApiKey::Fetch, version, frame, "fetch")?;
     if resp.node_endpoints.is_empty() {
         return Ok(None);
     }
@@ -273,17 +309,83 @@ async fn rewrite_fetch(
     encode_response(version, &resp, ApiKey::Fetch, &header)
 }
 
-async fn rewrite_describe_cluster(
+/// Same shape as [`rewrite_fetch`] for `ShareFetchResponse`.
+async fn rewrite_share_fetch(
     version: i16,
-    frame: &[u8],
+    frame: &Bytes,
     provisioner: &dyn BrokerProvisioner,
 ) -> Result<Option<Bytes>, RewriteError> {
-    let mut buf = Bytes::copy_from_slice(frame);
-    let header_version = ApiKey::DescribeCluster.response_header_version(version);
-    let header = ResponseHeader::decode(&mut buf, header_version)
-        .map_err(|e| RewriteError::Decode(format!("describe_cluster header: {e}")))?;
-    let mut resp = DescribeClusterResponse::decode(&mut buf, version)
-        .map_err(|e| RewriteError::Decode(format!("describe_cluster body: {e}")))?;
+    let (header, mut resp): (_, ShareFetchResponse) =
+        decode_shared(ApiKey::ShareFetch, version, frame, "share_fetch")?;
+    if resp.node_endpoints.is_empty() {
+        return Ok(None);
+    }
+    for n in &mut resp.node_endpoints {
+        let host = n.host.to_string();
+        let Ok(port) = u16::try_from(n.port) else {
+            continue;
+        };
+        if port == 0 {
+            continue;
+        }
+        let local = provisioner
+            .ensure(&host, port)
+            .await
+            .map_err(|err| RewriteError::Bind {
+                host: host.clone(),
+                port,
+                err,
+            })?;
+        n.host = StrBytes::from_string("127.0.0.1".to_owned());
+        n.port = i32::from(local);
+    }
+    encode_response(version, &resp, ApiKey::ShareFetch, &header)
+}
+
+/// Same shape as [`rewrite_fetch`] for `ShareAcknowledgeResponse`.
+async fn rewrite_share_acknowledge(
+    version: i16,
+    frame: &Bytes,
+    provisioner: &dyn BrokerProvisioner,
+) -> Result<Option<Bytes>, RewriteError> {
+    let (header, mut resp): (_, ShareAcknowledgeResponse) = decode_shared(
+        ApiKey::ShareAcknowledge,
+        version,
+        frame,
+        "share_acknowledge",
+    )?;
+    if resp.node_endpoints.is_empty() {
+        return Ok(None);
+    }
+    for n in &mut resp.node_endpoints {
+        let host = n.host.to_string();
+        let Ok(port) = u16::try_from(n.port) else {
+            continue;
+        };
+        if port == 0 {
+            continue;
+        }
+        let local = provisioner
+            .ensure(&host, port)
+            .await
+            .map_err(|err| RewriteError::Bind {
+                host: host.clone(),
+                port,
+                err,
+            })?;
+        n.host = StrBytes::from_string("127.0.0.1".to_owned());
+        n.port = i32::from(local);
+    }
+    encode_response(version, &resp, ApiKey::ShareAcknowledge, &header)
+}
+
+async fn rewrite_describe_cluster(
+    version: i16,
+    frame: &Bytes,
+    provisioner: &dyn BrokerProvisioner,
+) -> Result<Option<Bytes>, RewriteError> {
+    let (header, mut resp): (_, DescribeClusterResponse) =
+        decode_shared(ApiKey::DescribeCluster, version, frame, "describe_cluster")?;
 
     for b in &mut resp.brokers {
         let host = b.host.to_string();
@@ -487,6 +589,375 @@ mod tests {
         assert_eq!(
             header.unknown_tagged_fields.get(&42).map(Bytes::as_ref),
             Some(b"tagged".as_slice()),
+        );
+    }
+
+    /// Local port `StaticProvisioner` hands out for every broker.
+    const LOCAL_PORT: i32 = 19092;
+
+    /// Encode a response the way it arrives from upstream: header, body.
+    fn encode_upstream_response<T: Encodable>(api: ApiKey, version: i16, resp: &T) -> Vec<u8> {
+        let mut out = BytesMut::new();
+        ResponseHeader::default()
+            .encode(&mut out, api.response_header_version(version))
+            .unwrap();
+        resp.encode(&mut out, version).unwrap();
+        out.to_vec()
+    }
+
+    fn share_fetch_response(
+        endpoints: &[(&str, i32)],
+    ) -> kafka_protocol::messages::ShareFetchResponse {
+        use kafka_protocol::messages::share_fetch_response::{
+            NodeEndpoint, PartitionData, ShareFetchableTopicResponse,
+        };
+
+        let mut partition = PartitionData::default();
+        partition.records = Some(Bytes::from_static(b"opaque record batch bytes"));
+        let mut topic = ShareFetchableTopicResponse::default();
+        topic.topic_id = Uuid::from_u128(7);
+        topic.partitions = vec![partition];
+        let mut resp = kafka_protocol::messages::ShareFetchResponse::default();
+        resp.responses = vec![topic];
+        resp.node_endpoints = endpoints
+            .iter()
+            .map(|(host, port)| {
+                let mut endpoint = NodeEndpoint::default();
+                endpoint.node_id = BrokerId(2);
+                endpoint.host = StrBytes::from_string((*host).to_owned());
+                endpoint.port = *port;
+                endpoint
+            })
+            .collect();
+        resp
+    }
+
+    /// KIP-932: a `ShareFetch` response redirects the client with the
+    /// same `node_endpoints[]` as Fetch v16+. Left as is, the share
+    /// consumer connects straight to the broker and leaves the capture.
+    #[tokio::test]
+    async fn rewrites_share_fetch_node_endpoints_to_local_listeners() {
+        use kafka_protocol::messages::ShareFetchResponse;
+
+        let original = share_fetch_response(&[("kafka-mb-2.local", 39093)]);
+        for version in [1, 2] {
+            let bytes = encode_upstream_response(ApiKey::ShareFetch, version, &original);
+            let mut buf =
+                rewrite_response(78, version, &bytes, &StaticProvisioner, &TopicIdMap::new())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let header_version = ApiKey::ShareFetch.response_header_version(version);
+            ResponseHeader::decode(&mut buf, header_version).unwrap();
+            let rewritten = ShareFetchResponse::decode(&mut buf, version).unwrap();
+
+            assert_eq!(rewritten.node_endpoints[0].host.to_string(), "127.0.0.1");
+            assert_eq!(rewritten.node_endpoints[0].port, LOCAL_PORT);
+            // Only the endpoints change.
+            let mut expected = original.clone();
+            expected.node_endpoints = rewritten.node_endpoints.clone();
+            assert_eq!(rewritten, expected, "ShareFetch v{version}");
+        }
+    }
+
+    /// Without endpoints there is nothing to rewrite: the caller
+    /// forwards the original bytes.
+    #[tokio::test]
+    async fn share_responses_without_node_endpoints_are_left_alone() {
+        use kafka_protocol::messages::ShareAcknowledgeResponse;
+
+        let fetch = encode_upstream_response(ApiKey::ShareFetch, 1, &share_fetch_response(&[]));
+        let acknowledge = encode_upstream_response(
+            ApiKey::ShareAcknowledge,
+            1,
+            &ShareAcknowledgeResponse::default(),
+        );
+        for (api_key, bytes) in [(78, fetch), (79, acknowledge)] {
+            let rewritten =
+                rewrite_response(api_key, 1, &bytes, &StaticProvisioner, &TopicIdMap::new())
+                    .await
+                    .unwrap();
+            assert!(rewritten.is_none(), "api key {api_key}");
+        }
+    }
+
+    /// Same redirect on a `ShareAcknowledge` response.
+    #[tokio::test]
+    async fn rewrites_share_acknowledge_node_endpoints_to_local_listeners() {
+        use kafka_protocol::messages::share_acknowledge_response::NodeEndpoint;
+        use kafka_protocol::messages::ShareAcknowledgeResponse;
+
+        let mut endpoint = NodeEndpoint::default();
+        endpoint.node_id = BrokerId(2);
+        endpoint.host = StrBytes::from_static_str("kafka-mb-2.local");
+        endpoint.port = 39093;
+        let mut original = ShareAcknowledgeResponse::default();
+        original.node_endpoints = vec![endpoint];
+        for version in [1, 2] {
+            let bytes = encode_upstream_response(ApiKey::ShareAcknowledge, version, &original);
+            let mut buf =
+                rewrite_response(79, version, &bytes, &StaticProvisioner, &TopicIdMap::new())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let header_version = ApiKey::ShareAcknowledge.response_header_version(version);
+            ResponseHeader::decode(&mut buf, header_version).unwrap();
+            let rewritten = ShareAcknowledgeResponse::decode(&mut buf, version).unwrap();
+
+            assert_eq!(rewritten.node_endpoints[0].host.to_string(), "127.0.0.1");
+            assert_eq!(rewritten.node_endpoints[0].port, LOCAL_PORT);
+            let mut expected = original.clone();
+            expected.node_endpoints = rewritten.node_endpoints.clone();
+            assert_eq!(rewritten, expected, "ShareAcknowledge v{version}");
+        }
+    }
+    /// A version of a share-group response the vendored crate does not
+    /// decode (v0, spoken by Kafka 4.0's early access, or one newer than
+    /// the crate) is not ours to rewrite: it is left alone, like any
+    /// response without a rewriter, and is not an error.
+    #[tokio::test]
+    async fn share_responses_of_an_undecodable_version_are_left_alone() {
+        let body = encode_upstream_response(
+            ApiKey::ShareFetch,
+            1,
+            &share_fetch_response(&[("kafka-mb-2.local", 39093)]),
+        );
+        for api_key in [78, 79] {
+            for version in [0, 3] {
+                let outcome = rewrite_response(
+                    api_key,
+                    version,
+                    &body,
+                    &StaticProvisioner,
+                    &TopicIdMap::new(),
+                )
+                .await;
+                assert!(
+                    matches!(outcome, Ok(None)),
+                    "api key {api_key} v{version}: {outcome:?}"
+                );
+            }
+        }
+    }
+    fn fetch_response_with_records(endpoints: &[(&str, i32)]) -> FetchResponse {
+        use kafka_protocol::messages::fetch_response::{
+            FetchableTopicResponse, NodeEndpoint, PartitionData,
+        };
+
+        let mut partition = PartitionData::default();
+        partition.records = Some(Bytes::from_static(b"opaque record batch bytes"));
+        let mut topic = FetchableTopicResponse::default();
+        topic.topic_id = Uuid::from_u128(7);
+        topic.partitions = vec![partition];
+        let mut resp = FetchResponse::default();
+        resp.responses = vec![topic];
+        resp.node_endpoints = endpoints
+            .iter()
+            .map(|(host, port)| {
+                let mut endpoint = NodeEndpoint::default();
+                endpoint.node_id = BrokerId(2);
+                endpoint.host = StrBytes::from_string((*host).to_owned());
+                endpoint.port = *port;
+                endpoint
+            })
+            .collect();
+        resp
+    }
+
+    /// Fetch v16+ redirects (KIP-951) are rewritten, and nothing else in
+    /// the response changes.
+    #[tokio::test]
+    async fn rewrites_fetch_node_endpoints_to_local_listeners() {
+        let original = fetch_response_with_records(&[("kafka-mb-2.local", 39093)]);
+        for version in [16, 17] {
+            let frame = Bytes::from(encode_upstream_response(ApiKey::Fetch, version, &original));
+            let mut buf =
+                rewrite_response_bytes(1, version, &frame, &StaticProvisioner, &TopicIdMap::new())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let header_version = ApiKey::Fetch.response_header_version(version);
+            ResponseHeader::decode(&mut buf, header_version).unwrap();
+            let rewritten = FetchResponse::decode(&mut buf, version).unwrap();
+
+            assert_eq!(rewritten.node_endpoints[0].host.to_string(), "127.0.0.1");
+            assert_eq!(rewritten.node_endpoints[0].port, LOCAL_PORT);
+            let mut expected = original.clone();
+            expected
+                .node_endpoints
+                .clone_from(&rewritten.node_endpoints);
+            assert_eq!(rewritten, expected, "Fetch v{version}");
+        }
+    }
+
+    /// The rewriter decodes from the frame it is handed: the record sets
+    /// and strings of what it decodes are slices of that frame, not of a
+    /// copy made first.
+    #[test]
+    fn fetch_and_share_responses_are_decoded_without_copying_the_frame() {
+        use kafka_protocol::messages::share_acknowledge_response::NodeEndpoint;
+
+        fn is_a_slice_of(frame: &Bytes, field: &[u8]) -> bool {
+            !field.is_empty() && frame.as_ptr_range().contains(&field.as_ptr())
+        }
+
+        let fetch = fetch_response_with_records(&[]);
+        let frame = Bytes::from(encode_upstream_response(ApiKey::Fetch, 16, &fetch));
+        let (_, decoded): (_, FetchResponse) =
+            decode_shared(ApiKey::Fetch, 16, &frame, "fetch").unwrap();
+        let records = decoded.responses[0].partitions[0].records.as_ref().unwrap();
+        assert!(is_a_slice_of(&frame, records), "Fetch records");
+
+        let share_fetch = share_fetch_response(&[]);
+        let frame = Bytes::from(encode_upstream_response(
+            ApiKey::ShareFetch,
+            1,
+            &share_fetch,
+        ));
+        let (_, decoded): (_, ShareFetchResponse) =
+            decode_shared(ApiKey::ShareFetch, 1, &frame, "share_fetch").unwrap();
+        let records = decoded.responses[0].partitions[0].records.as_ref().unwrap();
+        assert!(is_a_slice_of(&frame, records), "ShareFetch records");
+
+        // No record set in this one: a string field stands in.
+        let mut endpoint = NodeEndpoint::default();
+        endpoint.host = StrBytes::from_static_str("kafka-mb-2.local");
+        let mut share_acknowledge = ShareAcknowledgeResponse::default();
+        share_acknowledge.node_endpoints = vec![endpoint];
+        let frame = Bytes::from(encode_upstream_response(
+            ApiKey::ShareAcknowledge,
+            1,
+            &share_acknowledge,
+        ));
+        let (_, decoded): (_, ShareAcknowledgeResponse) =
+            decode_shared(ApiKey::ShareAcknowledge, 1, &frame, "share_acknowledge").unwrap();
+        let host = decoded.node_endpoints[0].host.as_bytes();
+        assert!(is_a_slice_of(&frame, host), "ShareAcknowledge host");
+    }
+    /// Provisioner that notes, the first time it is asked for a
+    /// listener, whether `frame` is shared at that moment. The test holds
+    /// the only handle, so it can only be shared with what the rewriter
+    /// decoded from it.
+    struct SharingProbe<'a> {
+        frame: &'a Bytes,
+        shared_when_asked: parking_lot::Mutex<Option<bool>>,
+    }
+
+    #[async_trait]
+    impl BrokerProvisioner for SharingProbe<'_> {
+        async fn ensure(&self, _host: &str, _port: u16) -> io::Result<u16> {
+            self.shared_when_asked
+                .lock()
+                .get_or_insert(!self.frame.is_unique());
+            Ok(19092)
+        }
+    }
+
+    /// One response of each rewritten kind, each naming one broker to
+    /// provision: `(name, api key, version, frame)`.
+    fn one_response_of_each_rewritten_kind() -> Vec<(&'static str, i16, i16, Vec<u8>)> {
+        use kafka_protocol::messages::describe_cluster_response::DescribeClusterBroker;
+        use kafka_protocol::messages::find_coordinator_response::Coordinator;
+        use kafka_protocol::messages::produce_response::NodeEndpoint as ProduceEndpoint;
+        use kafka_protocol::messages::share_acknowledge_response::NodeEndpoint as ShareEndpoint;
+
+        const HOST: &str = "kafka-mb-2.local";
+        let mut coordinator = Coordinator::default();
+        coordinator.host = StrBytes::from_static_str(HOST);
+        coordinator.port = 39093;
+        let mut find_coordinator = FindCoordinatorResponse::default();
+        find_coordinator.coordinators = vec![coordinator];
+        let mut cluster_broker = DescribeClusterBroker::default();
+        cluster_broker.host = StrBytes::from_static_str(HOST);
+        cluster_broker.port = 39093;
+        let mut describe_cluster = DescribeClusterResponse::default();
+        describe_cluster.brokers = vec![cluster_broker];
+        let mut produce_endpoint = ProduceEndpoint::default();
+        produce_endpoint.host = StrBytes::from_static_str(HOST);
+        produce_endpoint.port = 39093;
+        let mut produce = ProduceResponse::default();
+        produce.node_endpoints = vec![produce_endpoint];
+        let mut share_endpoint = ShareEndpoint::default();
+        share_endpoint.host = StrBytes::from_static_str(HOST);
+        share_endpoint.port = 39093;
+        let mut share_acknowledge = ShareAcknowledgeResponse::default();
+        share_acknowledge.node_endpoints = vec![share_endpoint];
+        let fetch = fetch_response_with_records(&[(HOST, 39093)]);
+        let share_fetch = share_fetch_response(&[(HOST, 39093)]);
+
+        vec![
+            (
+                "Metadata",
+                3,
+                12,
+                build_metadata_response_bytes(12, vec![(2, HOST, 39093)]),
+            ),
+            (
+                "FindCoordinator",
+                10,
+                4,
+                encode_upstream_response(ApiKey::FindCoordinator, 4, &find_coordinator),
+            ),
+            (
+                "DescribeCluster",
+                60,
+                1,
+                encode_upstream_response(ApiKey::DescribeCluster, 1, &describe_cluster),
+            ),
+            (
+                "Produce",
+                0,
+                10,
+                encode_upstream_response(ApiKey::Produce, 10, &produce),
+            ),
+            (
+                "Fetch",
+                1,
+                16,
+                encode_upstream_response(ApiKey::Fetch, 16, &fetch),
+            ),
+            (
+                "ShareFetch",
+                78,
+                1,
+                encode_upstream_response(ApiKey::ShareFetch, 1, &share_fetch),
+            ),
+            (
+                "ShareAcknowledge",
+                79,
+                1,
+                encode_upstream_response(ApiKey::ShareAcknowledge, 1, &share_acknowledge),
+            ),
+        ]
+    }
+
+    /// Every rewriter decodes from the frame it is handed, not from a
+    /// copy made first: while it asks for a listener, what it decoded
+    /// shares the frame's buffer.
+    #[tokio::test]
+    async fn every_rewriter_decodes_without_copying_the_frame() {
+        let mut copied = Vec::new();
+        for (name, api_key, version, body) in one_response_of_each_rewritten_kind() {
+            let frame = Bytes::from(body);
+            assert!(frame.is_unique(), "{name}: the test holds the only handle");
+            let probe = SharingProbe {
+                frame: &frame,
+                shared_when_asked: parking_lot::Mutex::new(None),
+            };
+            let rewritten =
+                rewrite_response_bytes(api_key, version, &frame, &probe, &TopicIdMap::new())
+                    .await
+                    .unwrap();
+            assert!(rewritten.is_some(), "{name} is rewritten");
+            let shared = *probe.shared_when_asked.lock();
+            assert!(shared.is_some(), "{name}: no listener was asked for");
+            if shared == Some(false) {
+                copied.push(name);
+            }
+        }
+        assert!(
+            copied.is_empty(),
+            "decoded from a copy of the frame: {copied:?}"
         );
     }
 }

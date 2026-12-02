@@ -85,10 +85,10 @@ export interface ProtoFrame {
    */
   summary?: FrameSummary;
   /**
-   * Set when the proxy accepted the client TCP but couldn't reach
-   * upstream — the frame was decoded from the client send but never
-   * forwarded. Surfaces in the Protocol tab as an error-state row so
-   * the user can see what the client emitted and how it retried.
+   * Why the frame could not be forwarded when it arrived: the proxy
+   * accepted the client TCP but couldn't reach upstream. The proxy
+   * holds it and forwards it if upstream comes back; a captured
+   * response is the only sign that it went out.
    */
   frameError?: string;
 }
@@ -199,6 +199,10 @@ export interface KafkaMessage {
   offset: number;
   /** Stringified key, truncated to ~128 chars for the live preview. */
   key: string | null;
+  /** True when `key` is a cut preview of a longer key (suffixed with
+   *  `…`). The preview is not the key: an `envelope.key ==` filter built
+   *  from it can never match. The full key is on `KafkaMessageDetail`. */
+  keyTruncated: boolean;
   schemaName: string | null;
   /** Legacy magic-byte schema id (`0x00 | u32_be id | …` payload
    *  prefix). Mutually exclusive with `schemaGuid` in practice. */
@@ -401,7 +405,7 @@ export interface ProfileTlsMetadata {
   caPath: string | null;
   certPath: string | null;
   keyPath: string | null;
-  /** True when a TLS key password is stored in the OS keychain. */
+  /** True when a TLS key password is stored in `secrets.json`. */
   hasKeyPassword: boolean;
 }
 
@@ -409,7 +413,7 @@ export interface ProfileAuthMetadata {
   mechanism: SaslMechanism;
   username: string;
   useTls: boolean;
-  /** True when a password is stored in the OS keychain for this profile. */
+  /** True when a password is stored in `secrets.json` for this profile. */
   hasPassword: boolean;
   tls: ProfileTlsMetadata | null;
 }
@@ -428,13 +432,13 @@ export interface UpstreamTlsMetadata {
 
 /**
  * Proxy-mode upstream SASL settings persisted in a profile. The
- * password lives in the OS keychain (slot `<name>::proxy-sasl`); on
+ * password lives in `secrets.json` (slot `<name>::proxy-sasl`); on
  * load the dialog re-prompts the user.
  */
 export interface UpstreamSaslMetadata {
   mechanism: SaslMechanism;
   username: string;
-  /** True when a password is stored in the OS keychain for this profile. */
+  /** True when a password is stored in `secrets.json` for this profile. */
   hasPassword: boolean;
 }
 
@@ -453,7 +457,7 @@ export interface ProfileMetadata {
 export interface LoadedProfile extends ProfileMetadata {
   password: string | null;
   keyPassword: string | null;
-  /** Proxy-mode upstream SASL password resolved from the keychain. */
+  /** Proxy-mode upstream SASL password resolved from `secrets.json`. */
   upstreamSaslPassword: string | null;
 }
 
@@ -461,7 +465,7 @@ export interface SaveProfileTls {
   caPath: string | null;
   certPath: string | null;
   keyPath: string | null;
-  /** `null` to leave any existing keychain TLS key password untouched. */
+  /** `null` to leave any stored TLS key password untouched. */
   keyPassword: string | null;
 }
 
@@ -469,7 +473,7 @@ export interface SaveProfileAuth {
   mechanism: SaslMechanism;
   username: string;
   useTls: boolean;
-  /** `null` to leave any existing keychain password untouched. */
+  /** `null` to leave any stored password untouched. */
   password: string | null;
   tls: SaveProfileTls | null;
 }
@@ -477,7 +481,7 @@ export interface SaveProfileAuth {
 /**
  * Proxy-mode upstream TLS args sent on save. Paths are stored in
  * cleartext on disk; there is no key file in proxy mode (the proxy
- * does not present a client cert), so no keychain entry is involved.
+ * does not present a client cert), so no secret is stored for it.
  */
 export interface SaveProfileUpstreamTls {
   /** SNI / cert hostname. Empty string = derive from the bootstrap host. */
@@ -489,12 +493,12 @@ export interface SaveProfileUpstreamTls {
 /**
  * Proxy-mode upstream SASL args sent on save. `password` follows the
  * same `Some(secret) | Some("") | null` semantics as `SaveProfileAuth`:
- * `null` leaves the keychain entry untouched.
+ * `null` leaves the stored entry untouched.
  */
 export interface SaveProfileUpstreamSasl {
   mechanism: SaslMechanism;
   username: string;
-  /** `null` to leave any existing keychain proxy-SASL password untouched. */
+  /** `null` to leave any stored proxy-SASL password untouched. */
   password: string | null;
 }
 

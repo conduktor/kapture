@@ -73,7 +73,7 @@ export function ConnectionDialog({
   const [saslUsername, setSaslUsername] = useState("");
   const [saslPassword, setSaslPassword] = useState("");
   const [validationError, setValidationError] = useState<string | null>(null);
-  // True when the loaded profile has a SASL password in the keychain
+  // True when the loaded profile has a SASL password in `secrets.json`
   // but we deliberately don't paste it back into the form — surfaces a
   // "re-enter password" hint so the user knows why it's blank.
   const [savedSaslPasswordHint, setSavedSaslPasswordHint] = useState(false);
@@ -294,8 +294,12 @@ export function ConnectionDialog({
       if (profile.upstreamTls !== null) {
         setUseTls(true);
         setTlsServerName(profile.upstreamTls.serverName);
-        setTlsCaPath(profile.upstreamTls.caPath ?? "");
-        setTlsSkipHostname(profile.upstreamTls.skipHostnameVerification);
+        const caPath = profile.upstreamTls.caPath ?? "";
+        setTlsCaPath(caPath);
+        // The name waiver exists only with a CA file (the backend
+        // refuses it otherwise); a profile saved before that rule
+        // loads with the box off rather than in a state Start rejects.
+        setTlsSkipHostname(profile.upstreamTls.skipHostnameVerification && caPath.trim() !== "");
       } else {
         setUseTls(false);
         setTlsServerName("");
@@ -303,16 +307,16 @@ export function ConnectionDialog({
         setTlsSkipHostname(false);
       }
       // Restore proxy-mode SASL state. The backend resolves the
-      // upstream SASL password from the OS keychain at load time
+      // upstream SASL password from `secrets.json` at load time
       // (`<name>::proxy-sasl`); when present we paste it back into
       // the form so a profile load is one click away from a working
       // proxy. Earlier behaviour left the field blank ("defence in
       // depth") which was painful in practice — the secret already
-      // round-trips through the keychain on every save, so reading it
+      // round-trips through that file on every save, so reading it
       // back doesn't broaden the threat surface.
       // The "re-enter" hint only surfaces in the broken case where
-      // `hasPassword === true` but the keychain returned nothing
-      // (entry wiped out-of-band, no keychain backend in this env).
+      // `hasPassword === true` but `secrets.json` held nothing
+      // (entry removed out-of-band, file lost or unreadable).
       if (profile.upstreamSasl !== null) {
         setUseSasl(true);
         setSaslMechanism(profile.upstreamSasl.mechanism);
@@ -352,7 +356,7 @@ export function ConnectionDialog({
       return;
     }
     // Snapshot the proxy-mode TLS / SASL form state into the profile.
-    // The password is keychain-resident: pass it along when the user
+    // The password lives in `secrets.json`: pass it along when the user
     // typed one, otherwise `null` (= leave any existing entry alone).
     // Empty string would *clear* the entry — we don't want that on a
     // round-trip save where the form simply hasn't been filled in.
@@ -588,31 +592,47 @@ export function ConnectionDialog({
               <label className="dialog__field">
                 <span className="dialog__label">
                   CA certificate path (optional)
-                  <span className="dialog__hint-inline">empty = system roots</span>
+                  <span className="dialog__hint-inline">empty = built-in public CAs</span>
                 </span>
                 <input
                   className="dialog__input"
                   value={tlsCaPath}
                   onChange={(e) => {
                     setTlsCaPath(e.target.value);
+                    if (e.target.value.trim() === "") {
+                      setTlsSkipHostname(false);
+                    }
                     clearTestResult();
                   }}
                   placeholder="/path/to/ca.pem"
                   spellCheck={false}
                   autoComplete="off"
                 />
+                <span className="dialog__hint">
+                  A PEM file: the CA that signed the broker&apos;s certificate, or for a self-signed
+                  broker that certificate itself.
+                </span>
               </label>
-              <label className="dialog__check">
-                <input
-                  type="checkbox"
-                  checked={tlsSkipHostname}
-                  onChange={(e) => {
-                    setTlsSkipHostname(e.target.checked);
-                    clearTestResult();
-                  }}
-                />
-                <span>Skip hostname verification</span>
-              </label>
+              <div className="dialog__field">
+                <label className="dialog__check">
+                  <input
+                    type="checkbox"
+                    checked={tlsSkipHostname}
+                    disabled={tlsCaPath.trim() === ""}
+                    onChange={(e) => {
+                      setTlsSkipHostname(e.target.checked);
+                      clearTestResult();
+                    }}
+                    aria-describedby="tls-skip-hostname-hint"
+                  />
+                  <span>Skip hostname verification</span>
+                </label>
+                <span className="dialog__hint" id="tls-skip-hostname-hint">
+                  Needs a CA certificate path: against the public CAs, any certificate issued to
+                  anyone would pass. With one, accepts a certificate from that file issued for
+                  another host name (IP address, port-forward).
+                </span>
+              </div>
             </>
           ) : null}
           <label className="dialog__check">

@@ -4,7 +4,7 @@
  * The grammar lives in `src-tauri/src/filter.pest`. Keep this in sync:
  *   - strings are double-quoted; backslash, double-quote and control bytes
  *     are escaped to keep the input single-line and unambiguous
- *   - numbers are emitted as-is
+ *   - numbers are emitted as-is (see `isNumberLiteral` for what qualifies)
  *   - booleans → `true` / `false`
  *   - null is not a first-class literal in the DSL (callers must avoid
  *     emitting it; this module returns `false` as a defensive no-match)
@@ -30,6 +30,19 @@ export function isValidPath(path: string): boolean {
     return false;
   }
   return path.split(".").every(isValidPathSegment);
+}
+
+// Mirrors `number` in `filter.pest`.
+const NUMBER_LITERAL_RE = /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/u;
+
+/**
+ * True when `text` is a number the DSL can spell. Decoded payloads can
+ * carry number tokens it cannot (`NaN`, `inf` from an Avro double);
+ * callers hide the filter affordance for those rather than emit an
+ * expression the backend rejects.
+ */
+export function isNumberLiteral(text: string): boolean {
+  return NUMBER_LITERAL_RE.test(text);
 }
 
 export function escapeString(raw: string): string {

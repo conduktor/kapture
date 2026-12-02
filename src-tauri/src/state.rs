@@ -12,6 +12,7 @@ use crate::correlator::{ProtoCorrelator, ProtoFrame};
 use crate::filter::CompiledFilter;
 #[cfg(unix)]
 use crate::jvm_tap::JvmTapHandle;
+use crate::mcp::McpServerStatus;
 use crate::message::CapturedMessage;
 use crate::profiles::ProfileStore;
 use crate::ring_buffer::RingBuffer;
@@ -30,6 +31,10 @@ pub struct AppState {
     /// to `false` so an agent cannot kick off `kapture_set_proxy_target`
     /// without an explicit human action in the GUI.
     mcp_connect_allowed: AtomicBool,
+    /// Whether the MCP server is serving, and on which port. Written
+    /// once by `mcp::spawn`; `mcp_info` reads it so the GUI never hands
+    /// out a URL and a token for a port another program holds.
+    mcp_server: RwLock<McpServerStatus>,
     /// Reservation flag flipped under `inner.lock()` to make the
     /// "no current proxy, install one" sequence atomic. Distinct
     /// from `inner.proxy.is_some()` because the reserve happens before
@@ -97,6 +102,7 @@ impl AppState {
             filter: Arc::new(RwLock::new(None)),
             profiles,
             mcp_connect_allowed: AtomicBool::new(false),
+            mcp_server: RwLock::new(McpServerStatus::Starting),
             proxy_pending: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             pinned_messages: Mutex::new(None),
@@ -278,6 +284,15 @@ impl AppState {
 
     pub fn set_mcp_connect_allowed(&self, allowed: bool) {
         self.mcp_connect_allowed.store(allowed, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn mcp_server_status(&self) -> McpServerStatus {
+        self.mcp_server.read().clone()
+    }
+
+    pub fn set_mcp_server_status(&self, status: McpServerStatus) {
+        *self.mcp_server.write() = status;
     }
 
     pub fn is_paused(&self) -> bool {

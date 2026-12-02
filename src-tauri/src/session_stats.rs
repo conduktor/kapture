@@ -256,6 +256,7 @@ impl SessionFold {
             // SessionFold doesn't aggregate these — they intentionally
             // fall through with no work.
             FrameSummary::ApiVersionsResponse { .. }
+            | FrameSummary::TruncatedProduceRequest { .. }
             | FrameSummary::ProduceResponse { .. }
             | FrameSummary::InitProducerIdRequest { .. }
             | FrameSummary::AddPartitionsToTxnRequest { .. }

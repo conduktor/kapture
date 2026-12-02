@@ -34,7 +34,7 @@ Attach a ByteBuddy agent to your Java Kafka client at startup:
 java -javaagent:kapture-jvm-agent.jar -jar your-app.jar
 ```
 
-The Java 17+ agent hooks `SslTransportLayer.read/write` and `PlaintextTransportLayer.read/write` inside the client JVM and streams plaintext Kafka bytes to Kapture over a Unix domain socket (`/tmp/kapture-tap.sock`, owner-only 0600). The TLS connection stays end-to-end with the real broker — real cert, real handshake, real mTLS / SASL / pinning. There is no second TLS session, no fake cert to install, no client config change.
+The Java 17+ agent hooks `SslTransportLayer.read/write` and `PlaintextTransportLayer.read/write` inside the client JVM and streams plaintext Kafka bytes to Kapture over a Unix domain socket (`/tmp/kapture-tap.sock`, owner-only 0600). The agent sends them only to a socket owned by the user its JVM runs as; a JVM that runs as someone else (root in a container, a service account) has to be told whose socket to expect, with `-Dkapture.tap.socket.owner=<uid>`. The TLS connection stays end-to-end with the real broker — real cert, real handshake, real mTLS / SASL / pinning. There is no second TLS session, no fake cert to install, no client config change.
 
 ```
 your Java client ─────────TLS────────▶ real broker
@@ -78,7 +78,7 @@ Kapture-managed service account are roadmap items. Client-certificate identity
 - **Live wire view.** Every Kafka API request/response decoded — `corr_id`, RTT, payload size, full body tree. Apache Kafka 4.x compatible (including KIP-516 topic IDs and KIP-932 Share Groups).
 - **Messages tab.** Decoded records flattened from Produce requests and Fetch responses. Each record back-links to the frame it rode on so you jump from the message to the wire in one click.
 - **Filter DSL.** Wireshark-style: `topic == "orders" && envelope.size > 1024 && headers.tenant == "acme"`. Compose, autocomplete, save.
-- **Connection profiles.** Bootstrap, TLS, SASL — saved locally; passwords in the OS keychain. Last-used profile is pre-selected on launch.
+- **Connection profiles.** Bootstrap, TLS, SASL — saved locally; passwords are kept unencrypted in a separate file that only your user account can read (`secrets.json`, mode 0600 on macOS and Linux). Last-used profile is pre-selected on launch.
 - **Expert info — 33 detectors.** Kapture flags client + cluster anti-patterns on the wire as you go: overcommit, producer-per-record, tiny batches, rebalance loop, stale-leader producing, mixed `api_version`, SASL session-too-short, failing SASL authentication, `acks=0`, compression-off, non-idempotent producer, producer-instance leak (PagerDuty 2025 shape), transactional zombie, auto-commit cadence, tight fetch polling, `INVALID_FETCH_SESSION_EPOCH` cascade, throttle pressure (KIP-219), metadata storm, classic rebalance on a KIP-848 or KIP-1071 cluster, `MESSAGE_TOO_LARGE`, `OFFSET_OUT_OF_RANGE`, cooperative-sticky churn, commit-during-rebalance, ACL deny storm, `UNKNOWN_TOPIC_OR_PARTITION` poll loop, coordinator churn, slow consumer poll stall, hung requests, in-flight saturation, excessive idempotent in-flight, `read_uncommitted` on transactional traffic, partition skew, and retry storm. Each finding names the `client.id`s behind it.
 - **Bonus: agent-driven.** A local MCP server (`http://127.0.0.1:7878/mcp`) exposes capture / filter / inspect tools so an IDE agent (Claude Code, Cursor, Windsurf) can drive Kapture for you. SASL frames redacted before they cross the boundary.
 

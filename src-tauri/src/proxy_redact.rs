@@ -29,6 +29,13 @@
 //! replaced, so `error_code`, `error_message` and `session_lifetime_ms`
 //! stay readable for the inspector and the detectors. A response that
 //! doesn't decode gets the request placeholder instead.
+//!
+//! Before KIP-152 the same exchange has no `SaslAuthenticate` frame to
+//! recognise: after a `SaslHandshake` v0, client and broker trade bare
+//! tokens behind a size prefix, with no Kafka header and so no API key.
+//! `proxy.rs` follows that exchange per connection and gives every
+//! frame of it, both ways, [`redacted_sasl_token`] for an inspector
+//! copy.
 
 use bytes::{Bytes, BytesMut};
 use kafka_protocol::messages::{ApiKey, ResponseHeader, SaslAuthenticateResponse};
@@ -45,6 +52,21 @@ const PLACEHOLDER: &[u8] = b"[REDACTED SaslAuthenticate body]";
 
 /// Replacement for `auth_bytes` in a `SaslAuthenticateResponse`.
 const AUTH_BYTES_PLACEHOLDER: &[u8] = b"[REDACTED SaslAuthenticate auth_bytes]";
+
+/// Stands in for a pre-KIP-152 SASL token, whichever side sent it.
+const TOKEN_PLACEHOLDER: &[u8] = b"[REDACTED SASL token]";
+
+/// Inspector copy of a bare SASL token: size prefix, then the
+/// placeholder. It takes nothing of the token, so nothing of it is
+/// ever copied.
+#[must_use]
+pub fn redacted_sasl_token() -> Vec<u8> {
+    let body_len = i32::try_from(TOKEN_PLACEHOLDER.len()).unwrap_or(i32::MAX);
+    let mut out = Vec::with_capacity(4 + TOKEN_PLACEHOLDER.len());
+    out.extend_from_slice(&body_len.to_be_bytes());
+    out.extend_from_slice(TOKEN_PLACEHOLDER);
+    out
+}
 
 /// Build a redacted copy of `payload` (the value `build_proto_event`
 /// would otherwise put in `ProtoEvent.payload`, i.e. it includes the
@@ -224,6 +246,36 @@ mod tests {
         payload.truncate(payload.len() - 6);
         let redacted = redact_sasl_authenticate_response(payload, 2);
         assert_eq!(&redacted[4..], PLACEHOLDER);
+    }
+
+    /// The token placeholder is filed under `SaslAuthenticate` v0 (see
+    /// `proxy::sasl_token_event`). Read as that request or response it
+    /// must come to nothing: no decoded body, no `client_id`, and above
+    /// all no summary, which would hand the SASL detectors an error
+    /// code made of placeholder letters.
+    #[test]
+    fn redacted_sasl_token_decodes_as_nothing() {
+        use crate::proto_event::ProtoDirection;
+
+        let token = redacted_sasl_token();
+
+        assert_eq!(&token[4..], TOKEN_PLACEHOLDER);
+        assert_eq!(
+            i32::from_be_bytes(token[..4].try_into().unwrap()),
+            i32::try_from(TOKEN_PLACEHOLDER.len()).unwrap()
+        );
+        let sasl_authenticate = API_KEY_SASL_AUTHENTICATE;
+        for direction in [ProtoDirection::Send, ProtoDirection::Recv] {
+            assert!(
+                crate::proto_decode::decode_frame(sasl_authenticate, 0, direction, &token)
+                    .is_none()
+            );
+            assert!(
+                crate::proto_summary::extract_summary(sasl_authenticate, 0, direction, &token)
+                    .is_none()
+            );
+        }
+        assert!(crate::proto_summary::request_client_id(sasl_authenticate, 0, &token).is_none());
     }
 
     #[test]

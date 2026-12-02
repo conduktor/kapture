@@ -31,8 +31,9 @@ pub struct CaptureStats {
     pub ui_summary_drops: u64,
     /// Protocol events discarded by the bounded analyzer queue.
     pub analyzer_drops: u64,
-    /// Produce/Fetch records not retained because their bounded
-    /// extraction/pending budget was exhausted.
+    /// Produce/Fetch records not retained: their bounded
+    /// extraction/pending budget was exhausted, or the batch holding
+    /// them could not be decoded.
     pub record_extraction_drops: u64,
     /// Capture chunks lost by an external tap (JVM/eBPF).
     pub agent_drops: u64,

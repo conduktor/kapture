@@ -630,3 +630,80 @@ fn capture_lag_falls_back_for_incompatible_synthetic_clock() {
         250
     );
 }
+
+/// Produce v9 request frame (4-byte length prefix included) with the
+/// given `acks`, encoded by the vendored crate.
+fn make_produce_request_frame(corr_id: i32, acks: i16) -> Vec<u8> {
+    use bytes::BytesMut;
+    use kafka_protocol::messages::{ApiKey, ProduceRequest, RequestHeader};
+    use kafka_protocol::protocol::{Encodable, HeaderVersion, StrBytes};
+
+    let mut req = ProduceRequest::default();
+    req.acks = acks;
+    req.timeout_ms = 30_000;
+    let mut header = RequestHeader::default();
+    header.request_api_key = ApiKey::Produce as i16;
+    header.request_api_version = 9;
+    header.correlation_id = corr_id;
+    header.client_id = Some(StrBytes::from_static_str("producer-1"));
+    let mut body = BytesMut::new();
+    header
+        .encode(&mut body, ProduceRequest::header_version(9))
+        .unwrap();
+    req.encode(&mut body, 9).unwrap();
+
+    let mut frame = u32::try_from(body.len()).unwrap().to_be_bytes().to_vec();
+    frame.extend_from_slice(&body);
+    frame
+}
+
+/// An `acks=0` Produce request never gets a response, so it must not
+/// stay in the per-connection correlation map: a producer could
+/// otherwise fill it (`MAX_IN_FLIGHT_REQUESTS_PER_CONNECTION`) and the
+/// next request would be a stream error.
+#[tokio::test]
+async fn acks_zero_produce_requests_do_not_fill_the_tap_correlation_map() {
+    let correlator = Arc::new(ProtoCorrelator::new());
+    let mut session = AgentSession::new();
+    let total = i32::try_from(crate::proxy::MAX_IN_FLIGHT_REQUESTS_PER_CONNECTION).unwrap() + 1;
+    for corr_id in 0..total {
+        let frame = make_produce_request_frame(corr_id, 0);
+        let result = process_payload(&mut session, &correlator, 1, 0, 0, 0.0, &frame);
+        assert!(result.is_ok(), "acks=0 Produce #{corr_id}: {result:?}");
+    }
+}
+
+/// Same from the agent's side of the socket: after that many `acks=0`
+/// Produce requests on one Kafka connection the session still reads.
+/// The health frame sent last is the probe: it is only counted by a
+/// live session.
+#[tokio::test]
+async fn agent_session_survives_an_acks_zero_producer() {
+    let (handle, correlator, path) = fresh_tap().await;
+    let mut stream = UnixStream::connect(&path).await.unwrap();
+
+    let total = i32::try_from(crate::proxy::MAX_IN_FLIGHT_REQUESTS_PER_CONNECTION).unwrap() + 1;
+    for corr_id in 0..total {
+        let frame = make_produce_request_frame(corr_id, 0);
+        // A closed session makes this write fail; the assertion below
+        // is what reports it.
+        if write_agent_frame(&mut stream, 0, 1, &frame).await.is_err() {
+            break;
+        }
+    }
+    let _ = write_agent_frame(&mut stream, DIRECTION_HEALTH, 0, &5u64.to_le_bytes()).await;
+
+    let alive = tokio::time::timeout(Duration::from_secs(5), async {
+        while correlator.agent_drops() != 5 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        alive.is_ok(),
+        "the agent session stopped reading after {total} acks=0 Produce requests"
+    );
+
+    drop(stream);
+    handle.stop().await;
+}

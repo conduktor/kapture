@@ -31,6 +31,7 @@ use kafka_protocol::messages::*;
 use kafka_protocol::protocol::Decodable;
 use schemars::JsonSchema;
 use serde::Serialize;
+use uuid::Uuid;
 
 use crate::proto_event::ProtoDirection;
 
@@ -87,6 +88,8 @@ pub enum FrameSummary {
     /// to lift `record_count` (offset 57), `attributes` (offset 21) and
     /// `producerId` (offset 43) for the first batch in the request.
     ProduceRequest {
+        /// Names only. A topic sent by id (v13+) is listed once a
+        /// Metadata response has named that id.
         topics: Vec<String>,
         /// `(topic, partition_index)` pairs that the request
         /// targets — feeds the stale-leader detector.
@@ -95,8 +98,8 @@ pub enum FrameSummary {
         /// bounded by the captured request prefix.
         partition_bytes: Vec<PartitionBytes>,
         /// Total number of records summed across every partition in
-        /// the request. `0` when records were truncated past the
-        /// captured prefix.
+        /// the request. Always the whole request's: a frame the capture
+        /// has cut is summarized as a `TruncatedProduceRequest` instead.
         record_count: u32,
         /// Total bytes of record payloads (`PartitionProduceData.records`
         /// length, summed). Approximates `batch.size` consumption.
@@ -121,6 +124,17 @@ pub enum FrameSummary {
         /// `-1` indicates a non-idempotent producer (no exactly-once
         /// guarantee on retries). Feeds the non-idempotent detector.
         first_batch_producer_id: Option<i64>,
+    },
+    /// A `ProduceRequest` larger than the capture (`PROTO_PAYLOAD_CAP`),
+    /// which `ProduceRequest::decode` cannot read. It states the two
+    /// fields of the request's head and nothing else: topics, record
+    /// count, sizes, codec and producer id are not in it because they
+    /// were not read. Their absence is not a zero.
+    TruncatedProduceRequest {
+        /// As in `ProduceRequest`.
+        transactional: bool,
+        /// As in `ProduceRequest`: with `0`, no response will come.
+        acks: i16,
     },
     /// Per-partition error codes from a `ProduceResponse`. We surface
     /// only entries with non-zero `error_code` and an optional
@@ -314,6 +328,8 @@ pub struct BrokerEndpoint {
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TopicPartition {
+    /// Topic name, or the topic id (hyphenated UUID) when the frame
+    /// carries the id alone. See `topic_key`.
     pub topic: String,
     pub partition: i32,
 }
@@ -321,6 +337,8 @@ pub struct TopicPartition {
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PartitionBytes {
+    /// Topic name, or the topic id (hyphenated UUID) when the frame
+    /// carries the id alone. See `topic_key`.
     pub topic: String,
     pub partition: i32,
     pub bytes: u64,
@@ -349,6 +367,8 @@ pub struct ListOffsetsAnswer {
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TopicPartitionError {
+    /// Topic name, or the topic id (hyphenated UUID) when the frame
+    /// carries the id alone. See `topic_key`.
     pub topic: String,
     pub partition: i32,
     pub error_code: i16,
@@ -357,6 +377,8 @@ pub struct TopicPartitionError {
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ProducePartitionError {
+    /// Topic name, or the topic id (hyphenated UUID) when the frame
+    /// carries the id alone. See `topic_key`.
     pub topic: String,
     pub partition: i32,
     pub error_code: i16,
@@ -367,31 +389,56 @@ pub struct ProducePartitionError {
     pub current_leader_id: Option<i32>,
 }
 
-/// Extract a [`FrameSummary`] from the raw wire bytes of a single
-/// Kafka protocol frame. Returns `None` when the api isn't projected,
-/// when the bytes are truncated, or when the header / body parse
-/// fails. Callers fall through to the existing `decoded: String` for
-/// frames without a structured projection.
+/// [`extract_summary_resolving`] with no topic id known.
+#[cfg(test)]
 pub fn extract_summary(
     api_key: i32,
     api_version: i16,
     direction: ProtoDirection,
     payload: &[u8],
 ) -> Option<FrameSummary> {
+    extract_summary_resolving(api_key, api_version, direction, payload, &|_| None)
+}
+
+/// Extract a [`FrameSummary`] from the raw wire bytes of a single
+/// Kafka protocol frame. Returns `None` when the api isn't projected,
+/// when the bytes are truncated, or when the header / body parse
+/// fails. Callers fall through to the existing `decoded: String` for
+/// frames without a structured projection. A truncated Produce request
+/// is the exception: its head is summarized (`TruncatedProduceRequest`).
+///
+/// Fetch and Produce requests name their topics by id only from v13
+/// (KIP-516). `topic_name_by_id` supplies the name for such an id when
+/// one is known; a topic it cannot name is left out, as before.
+pub fn extract_summary_resolving(
+    api_key: i32,
+    api_version: i16,
+    direction: ProtoDirection,
+    payload: &[u8],
+    topic_name_by_id: &dyn Fn(Uuid) -> Option<String>,
+) -> Option<FrameSummary> {
     if payload.len() < 8 {
         return None;
     }
     let api = ApiKey::try_from(i16::try_from(api_key).ok()?).ok()?;
     let mut buf = Bytes::copy_from_slice(payload);
-    // Wire layout is `size_prefix : i32 || header || body`. The size
-    // prefix is informational — `Decodable` consumes the header and
-    // body off the post-prefix slice.
-    let _size = buf.get_i32();
+    // Wire layout is `size_prefix : i32 || header || body`. `Decodable`
+    // consumes the header and body off the post-prefix slice; the size
+    // prefix tells whether the capture kept the whole frame.
+    let size = buf.get_i32();
+    let truncated = usize::try_from(size).is_ok_and(|size| size > buf.remaining());
     match direction {
         ProtoDirection::Send => {
             let header_version = api.request_header_version(api_version);
             RequestHeader::decode(&mut buf, header_version).ok()?;
-            extract_request(api, api_version, &mut buf)
+            if truncated && api == ApiKey::Produce {
+                let (transactional, acks) = produce_request_head(api_version, &buf)?;
+                return Some(FrameSummary::TruncatedProduceRequest {
+                    transactional,
+                    acks,
+                });
+            }
+            extract_request(api, api_version, &mut buf, topic_name_by_id)
         }
         ProtoDirection::Recv => {
             let header_version = api.response_header_version(api_version);
@@ -421,12 +468,81 @@ pub fn request_client_id(api_key: i32, api_version: i16, payload: &[u8]) -> Opti
     (!id.is_empty()).then(|| id.to_owned())
 }
 
+/// Name of a topic a request refers to: the one on the wire, or, when
+/// the request carries the topic id alone, the one `topic_name_by_id`
+/// has for it. Empty when there is neither.
+fn request_topic_name(
+    wire_name: &TopicName,
+    topic_id: Uuid,
+    topic_name_by_id: &dyn Fn(Uuid) -> Option<String>,
+) -> String {
+    if wire_name.0.is_empty() && !topic_id.is_nil() {
+        topic_name_by_id(topic_id).unwrap_or_default()
+    } else {
+        wire_name.0.to_string()
+    }
+}
+
+/// Unsigned varint, as flexible versions encode lengths.
+fn read_unsigned_varint(buf: &mut &[u8]) -> Option<u32> {
+    let mut value = 0u32;
+    for shift in (0..u32::BITS).step_by(7) {
+        let (byte, rest) = buf.split_first()?;
+        *buf = rest;
+        value |= u32::from(byte & 0x7F) << shift;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// `(transactional, acks)` from the front of a Produce request body:
+/// the nullable `transactional_id` (v3+), then `acks`. Topics and
+/// records are never looked at, so the answer holds for a body that is
+/// cut, or that does not decode further on.
+#[must_use]
+pub fn produce_request_head(version: i16, mut body: &[u8]) -> Option<(bool, i16)> {
+    let transactional_id_len = if version >= 9 {
+        // Compact nullable string: unsigned varint of `length + 1`, 0 for null.
+        usize::try_from(read_unsigned_varint(&mut body)?)
+            .ok()?
+            .saturating_sub(1)
+    } else if version >= 3 {
+        // Nullable string: `i16` length, -1 for null.
+        let (len, rest) = body.split_first_chunk::<2>()?;
+        body = rest;
+        usize::try_from(i16::from_be_bytes(*len)).unwrap_or(0)
+    } else {
+        0
+    };
+    let acks = body.get(transactional_id_len..)?.first_chunk::<2>()?;
+    Some((transactional_id_len > 0, i16::from_be_bytes(*acks)))
+}
+
+/// Key of a topic in a per-partition entry: its name when the wire
+/// carries one, else its id. Produce v13+, Fetch v13+ and `OffsetCommit`
+/// v10+ send the id alone (KIP-516); keyed by an empty name, every topic
+/// of such a frame would collapse into one. The id is not resolved here:
+/// it is the stable key, and whoever displays it looks the name up.
+fn topic_key(wire_name: &TopicName, topic_id: Uuid) -> String {
+    if wire_name.0.is_empty() && !topic_id.is_nil() {
+        topic_id.to_string()
+    } else {
+        wire_name.0.to_string()
+    }
+}
+
 /// `ProduceRequest` summary extraction — split out of
 /// `extract_request` because it carries the bulk of the per-batch
 /// inspection (record count, first-batch attributes, first-batch
 /// producer id) and would otherwise blow the host function's line
 /// budget.
-fn extract_produce_request(buf: &mut Bytes, version: i16) -> Option<FrameSummary> {
+fn extract_produce_request(
+    buf: &mut Bytes,
+    version: i16,
+    topic_name_by_id: &dyn Fn(Uuid) -> Option<String>,
+) -> Option<FrameSummary> {
     let req = ProduceRequest::decode(buf, version).ok()?;
     let transactional = req
         .transactional_id
@@ -442,13 +558,14 @@ fn extract_produce_request(buf: &mut Bytes, version: i16) -> Option<FrameSummary
     let mut first_batch_compression: Option<u8> = None;
     let mut first_batch_producer_id: Option<i64> = None;
     for t in &req.topic_data {
-        let name = t.name.0.to_string();
+        let name = request_topic_name(&t.name, t.topic_id, topic_name_by_id);
         if !name.is_empty() {
-            topics.push(name.clone());
+            topics.push(name);
         }
+        let key = topic_key(&t.name, t.topic_id);
         for p in &t.partition_data {
             partitions.push(TopicPartition {
-                topic: name.clone(),
+                topic: key.clone(),
                 partition: p.index,
             });
             batch_count = batch_count.saturating_add(1);
@@ -456,7 +573,7 @@ fn extract_produce_request(buf: &mut Bytes, version: i16) -> Option<FrameSummary
                 let bytes = records.len() as u64;
                 batch_bytes = batch_bytes.saturating_add(bytes);
                 partition_bytes.push(PartitionBytes {
-                    topic: name.clone(),
+                    topic: key.clone(),
                     partition: p.index,
                     bytes,
                 });
@@ -491,7 +608,12 @@ fn extract_produce_request(buf: &mut Bytes, version: i16) -> Option<FrameSummary
 // improving readability — the long arms (Produce) are already
 // extracted into dedicated helpers above.
 #[allow(clippy::too_many_lines)]
-fn extract_request(api: ApiKey, version: i16, buf: &mut Bytes) -> Option<FrameSummary> {
+fn extract_request(
+    api: ApiKey,
+    version: i16,
+    buf: &mut Bytes,
+    topic_name_by_id: &dyn Fn(Uuid) -> Option<String>,
+) -> Option<FrameSummary> {
     match api {
         ApiKey::ApiVersions => {
             // Fields only exist v3+. Decoding earlier versions yields
@@ -506,7 +628,7 @@ fn extract_request(api: ApiKey, version: i16, buf: &mut Bytes) -> Option<FrameSu
                 client_software_version: req.client_software_version.to_string(),
             })
         }
-        ApiKey::Produce => extract_produce_request(buf, version),
+        ApiKey::Produce => extract_produce_request(buf, version, topic_name_by_id),
         ApiKey::InitProducerId => {
             let req = InitProducerIdRequest::decode(buf, version).ok()?;
             let transactional_id = req
@@ -551,7 +673,7 @@ fn extract_request(api: ApiKey, version: i16, buf: &mut Bytes) -> Option<FrameSu
                 topics: req
                     .topics
                     .iter()
-                    .map(|t| t.topic.0.to_string())
+                    .map(|t| request_topic_name(&t.topic, t.topic_id, topic_name_by_id))
                     .filter(|s| !s.is_empty())
                     .collect(),
                 min_bytes: req.min_bytes,
@@ -656,8 +778,8 @@ fn extract_request(api: ApiKey, version: i16, buf: &mut Bytes) -> Option<FrameSu
                 member_id: req.member_id.to_string(),
                 topics: req
                     .topics
-                    .into_iter()
-                    .map(|t| t.name.0.to_string())
+                    .iter()
+                    .map(|t| request_topic_name(&t.name, t.topic_id, topic_name_by_id))
                     .filter(|s| !s.is_empty())
                     .collect(),
             })
@@ -727,7 +849,7 @@ fn extract_produce_response(buf: &mut Bytes, version: i16) -> Option<FrameSummar
     let resp = ProduceResponse::decode(buf, version).ok()?;
     let mut errors: Vec<ProducePartitionError> = Vec::new();
     for t in &resp.responses {
-        let topic = t.name.0.to_string();
+        let topic = topic_key(&t.name, t.topic_id);
         for p in &t.partition_responses {
             if p.error_code == 0 {
                 continue;
@@ -908,7 +1030,7 @@ fn extract_response(api: ApiKey, version: i16, buf: &mut Bytes) -> Option<FrameS
                 .unwrap_or(0);
             let mut errors: Vec<TopicPartitionError> = Vec::new();
             for t in &resp.topics {
-                let topic = t.name.0.to_string();
+                let topic = topic_key(&t.name, t.topic_id);
                 for p in &t.partitions {
                     if p.error_code != 0 {
                         errors.push(TopicPartitionError {
@@ -1054,5 +1176,108 @@ mod tests {
         assert_eq!(request_client_id(0, 8, &cut), None);
         // ControlledShutdown (inter-broker) is unknown to the decoder.
         assert_eq!(request_client_id(7, 0, &request(7, 0, Some("x"))), None);
+    }
+    use bytes::{Bytes, BytesMut};
+    use kafka_protocol::messages::produce_request::{PartitionProduceData, TopicProduceData};
+    use kafka_protocol::messages::{
+        ApiKey, ProduceRequest, RequestHeader, TopicName, TransactionalId,
+    };
+    use kafka_protocol::protocol::{Encodable, HeaderVersion, StrBytes};
+
+    use super::{extract_summary, FrameSummary};
+    use crate::proto_event::ProtoDirection;
+
+    /// Request header and body of a Produce request writing 300 bytes to
+    /// partition 0 of `orders`.
+    fn produce(
+        version: i16,
+        transactional_id: Option<&'static str>,
+        acks: i16,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let mut partition = PartitionProduceData::default();
+        partition.records = Some(Bytes::from(vec![0; 300]));
+        let mut topic = TopicProduceData::default();
+        topic.name = TopicName(StrBytes::from_static_str("orders"));
+        topic.partition_data = vec![partition];
+        let mut req = ProduceRequest::default();
+        req.transactional_id =
+            transactional_id.map(|id| TransactionalId(StrBytes::from_static_str(id)));
+        req.acks = acks;
+        req.timeout_ms = 30_000;
+        req.topic_data = vec![topic];
+        let mut header = RequestHeader::default();
+        header.request_api_key = ApiKey::Produce as i16;
+        header.request_api_version = version;
+        header.correlation_id = 7;
+        header.client_id = Some(StrBytes::from_static_str("producer-1"));
+        let mut head = BytesMut::new();
+        header
+            .encode(&mut head, ProduceRequest::header_version(version))
+            .unwrap();
+        let mut body = BytesMut::new();
+        req.encode(&mut body, version).unwrap();
+        (head.to_vec(), body.to_vec())
+    }
+
+    /// The summary of a Produce frame of which the capture kept `kept`
+    /// bytes.
+    fn summary_of_capture(version: i16, frame: &[u8], kept: usize) -> Option<FrameSummary> {
+        let mut payload = i32::try_from(frame.len()).unwrap().to_be_bytes().to_vec();
+        payload.extend_from_slice(&frame[..kept]);
+        extract_summary(0, version, ProtoDirection::Send, &payload)
+    }
+
+    /// Wherever the capture cuts a Produce request past its head, the
+    /// summary is a `TruncatedProduceRequest` carrying the request's own
+    /// `acks` and transactional flag; before that there is none. The
+    /// whole frame keeps its `ProduceRequest` summary.
+    #[test]
+    fn cut_produce_request_is_summarized_by_its_head() {
+        for version in 3..=13 {
+            for (transactional_id, acks) in [(None, 0), (Some("txn-1"), -1), (None, 1)] {
+                let (head, body) = produce(version, transactional_id, acks);
+                let transactional_id_len = match (version >= 9, transactional_id) {
+                    (true, None) => 1,
+                    (false, None) => 2,
+                    (true, Some(id)) => 1 + id.len(),
+                    (false, Some(id)) => 2 + id.len(),
+                };
+                let request_head = head.len() + transactional_id_len + 2;
+                let mut frame = head;
+                frame.extend_from_slice(&body);
+
+                for kept in 0..frame.len() {
+                    let label = format!("Produce v{version} cut at {kept}/{}", frame.len());
+                    match summary_of_capture(version, &frame, kept) {
+                        None => assert!(kept < request_head, "{label}"),
+                        Some(FrameSummary::TruncatedProduceRequest {
+                            transactional,
+                            acks: read,
+                        }) => {
+                            assert!(kept >= request_head, "{label}");
+                            assert_eq!(
+                                (transactional, read),
+                                (transactional_id.is_some(), acks),
+                                "{label}"
+                            );
+                        }
+                        Some(other) => unreachable!("{label}: {other:?}"),
+                    }
+                }
+                assert!(matches!(
+                    summary_of_capture(version, &frame, frame.len()),
+                    Some(FrameSummary::ProduceRequest { acks: read, .. }) if read == acks
+                ));
+            }
+        }
+    }
+
+    /// A whole frame that does not decode is not a cut one: its head is
+    /// not summarized either.
+    #[test]
+    fn whole_but_malformed_produce_request_has_no_summary() {
+        let (mut frame, body) = produce(9, None, 1);
+        frame.extend_from_slice(&body[..body.len() - 40]);
+        assert!(summary_of_capture(9, &frame, frame.len()).is_none());
     }
 }

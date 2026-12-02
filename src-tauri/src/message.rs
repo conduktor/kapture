@@ -145,6 +145,10 @@ pub struct MessageSummary {
     /// Stringified key, truncated to a UI-friendly preview length.
     /// Full key is on the `CapturedMessage` (`inspect_message_by_id`).
     pub key: Option<String>,
+    /// `true` when `key` is a cut preview of a longer key. A consumer
+    /// must not compare the preview against `envelope.key`: it is not
+    /// the key, and no equality built from it can match.
+    pub key_truncated: bool,
     pub schema_name: Option<String>,
     pub schema_id: Option<u32>,
     pub schema_guid: Option<String>,
@@ -166,6 +170,10 @@ impl MessageSummary {
 
     #[must_use]
     pub fn from_full(m: &CapturedMessage) -> Self {
+        let key_truncated = m
+            .key
+            .as_ref()
+            .is_some_and(|k| k.len() > Self::KEY_PREVIEW_MAX);
         let key = m.key.as_ref().map(|k| {
             if k.len() <= Self::KEY_PREVIEW_MAX {
                 k.clone()
@@ -185,6 +193,7 @@ impl MessageSummary {
             partition: m.partition,
             offset: m.offset,
             key,
+            key_truncated,
             schema_name: m.schema_name.clone(),
             schema_id: m.schema_id,
             schema_guid: m.schema_guid.clone(),
@@ -196,5 +205,74 @@ impl MessageSummary {
             fetch: m.fetch.clone(),
             connection_id: m.connection_id,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decode::PrimitiveType;
+
+    fn message_with_key(key: Option<&str>) -> CapturedMessage {
+        CapturedMessage {
+            id: "id".to_owned(),
+            timestamp: "2026-05-05T12:00:00Z".to_owned(),
+            topic: "orders".to_owned(),
+            topic_id: None,
+            partition: 0,
+            offset: 0,
+            key: key.map(ToOwned::to_owned),
+            schema_name: None,
+            schema_id: None,
+            schema_guid: None,
+            schema_kind: None,
+            size_bytes: 0,
+            key_size: key.map_or(0, str::len),
+            value_size: 0,
+            headers: Vec::new(),
+            payload: DecodedValue::Primitive {
+                ty: PrimitiveType::Null,
+                value: String::new(),
+            },
+            raw_hex: String::new(),
+            raw_bytes: Vec::new(),
+            fetch: None,
+            connection_id: None,
+        }
+    }
+
+    #[test]
+    fn summary_keeps_a_short_key_whole() {
+        let key = "k".repeat(MessageSummary::KEY_PREVIEW_MAX);
+        let summary = MessageSummary::from_full(&message_with_key(Some(&key)));
+        assert_eq!(summary.key.as_deref(), Some(key.as_str()));
+        assert!(!summary.key_truncated);
+    }
+
+    #[test]
+    fn summary_flags_a_truncated_key() {
+        let key = "k".repeat(MessageSummary::KEY_PREVIEW_MAX + 1);
+        let summary = MessageSummary::from_full(&message_with_key(Some(&key)));
+        let preview = format!("{}…", "k".repeat(MessageSummary::KEY_PREVIEW_MAX));
+        assert_eq!(summary.key.as_deref(), Some(preview.as_str()));
+        assert!(summary.key_truncated);
+    }
+
+    #[test]
+    fn summary_of_a_null_key_is_not_truncated() {
+        let summary = MessageSummary::from_full(&message_with_key(None));
+        assert_eq!(summary.key, None);
+        assert!(!summary.key_truncated);
+    }
+
+    #[test]
+    fn summary_serializes_the_flag_in_camel_case() {
+        let key = "k".repeat(MessageSummary::KEY_PREVIEW_MAX + 1);
+        let summary = MessageSummary::from_full(&message_with_key(Some(&key)));
+        let json = serde_json::to_value(&summary).unwrap_or_default();
+        assert_eq!(
+            json.get("keyTruncated"),
+            Some(&serde_json::Value::Bool(true))
+        );
     }
 }

@@ -7,14 +7,14 @@
 //! deliberately *short* — heuristics, not algorithms — and grouped by
 //! category (producer, consumer, cluster).
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use crate::anti_patterns::fold::AntiPatternsFold;
+use crate::anti_patterns::fold::{is_topic_id, AntiPatternsFold};
 use crate::anti_patterns::kafka_errors as kerr;
 // Threshold constants now live in `DetectorConfig` (read via
 // `self.config.*`); only the structural window/cap constants are used
 // directly here.
-use crate::anti_patterns::state::PendingOffsetReset;
+use crate::anti_patterns::state::{PendingJoin, PendingOffsetReset};
 use crate::anti_patterns::state::{RATE_QUEUE_CAP, RATE_WINDOW};
 use crate::anti_patterns::{AntiPatternKind, Severity};
 use crate::correlator::ProtoFrame;
@@ -69,16 +69,14 @@ impl AntiPatternsFold {
     ) {
         const MAX_TRACKED_TOPICS: usize = 10_000;
         for partition in partitions {
-            if !self.partition_traffic.contains_key(&partition.topic)
+            let topic = self.topic_label(&partition.topic);
+            if !self.partition_traffic.contains_key(&topic)
                 && self.partition_traffic.len() >= MAX_TRACKED_TOPICS
             {
                 continue;
             }
             let (samples, total, count, hottest_partition, hottest_bytes) = {
-                let traffic = self
-                    .partition_traffic
-                    .entry(partition.topic.clone())
-                    .or_default();
+                let traffic = self.partition_traffic.entry(topic.clone()).or_default();
                 traffic.samples = traffic.samples.saturating_add(1);
                 traffic.total_bytes = traffic.total_bytes.saturating_add(partition.bytes);
                 let entry = traffic
@@ -113,9 +111,9 @@ impl AntiPatternsFold {
             if share >= self.config.partition_skew_ratio {
                 self.upsert(
                     AntiPatternKind::PartitionSkew,
-                    partition.topic.clone(),
+                    topic.clone(),
                     Severity::Warn,
-                    format!("Partition skew on {}", partition.topic),
+                    format!("Partition skew on {topic}"),
                     format!(
                         "Partition {hottest_partition} carries {:.1}% of {} observed Produce bytes across {count} partitions.",
                         share * 100.0,
@@ -251,12 +249,7 @@ impl AntiPatternsFold {
         transactional: bool,
         now: Instant,
     ) {
-        // Counters for the producer-per-record ratio.
-        {
-            let c = self.per_connection.entry(frame.connection_id).or_default();
-            c.produce_requests = c.produce_requests.saturating_add(1);
-        }
-        self.check_producer_per_record(frame);
+        self.count_produce(frame);
 
         // Tiny-batch shape tracking.
         self.update_produce_shape(frame, record_count, topics, now);
@@ -266,18 +259,43 @@ impl AntiPatternsFold {
 
         // acks=0 — silent durability loss.
         if acks == 0 {
-            self.upsert(
-                AntiPatternKind::Acks0,
-                format!("conn={}", frame.connection_id),
-                Severity::Warn,
-                format!("acks=0 producer (conn {})", frame.connection_id),
-                "ProduceRequest sent with acks=0 — broker crash between socket buffer and log write loses records silently.".into(),
-                frame,
-            );
+            self.flag_acks0(frame);
         }
 
-        // Txn tracking: this Produce arrived on a connection with an
-        // in-flight transactional id but no preceding AddPartitionsToTxn.
+        self.track_transactional_produce(frame, transactional);
+    }
+
+    /// A Produce the capture cut short. Its head states three facts: a
+    /// Produce was sent, with which `acks`, transactional or not. They go
+    /// wherever they are enough. Record count, sizes, codec and producer
+    /// id were not read: the batch-shape, codec, idempotence and skew
+    /// detectors hear nothing, an absence is not a zero.
+    pub(super) fn on_truncated_produce_request(
+        &mut self,
+        frame: &ProtoFrame,
+        acks: i16,
+        transactional: bool,
+    ) {
+        self.count_produce(frame);
+        if acks == 0 {
+            self.flag_acks0(frame);
+        }
+        self.track_transactional_produce(frame, transactional);
+    }
+
+    /// One more Produce on the connection, for the producer-per-record
+    /// ratio.
+    fn count_produce(&mut self, frame: &ProtoFrame) {
+        {
+            let c = self.per_connection.entry(frame.connection_id).or_default();
+            c.produce_requests = c.produce_requests.saturating_add(1);
+        }
+        self.check_producer_per_record(frame);
+    }
+
+    /// Txn tracking: this Produce arrived on a connection with an
+    /// in-flight transactional id but no preceding AddPartitionsToTxn.
+    fn track_transactional_produce(&mut self, frame: &ProtoFrame, transactional: bool) {
         if transactional || self.in_open_txn(frame.connection_id) {
             let conn = frame.connection_id;
             let (open_txn, no_add_partitions, txn_id) = {
@@ -306,6 +324,19 @@ impl AntiPatternsFold {
                 );
             }
         }
+    }
+
+    /// `acks=0` is read from the head of the request: it holds for a
+    /// Produce the capture cut short as well.
+    pub(super) fn flag_acks0(&mut self, frame: &ProtoFrame) {
+        self.upsert(
+            AntiPatternKind::Acks0,
+            format!("conn={}", frame.connection_id),
+            Severity::Warn,
+            format!("acks=0 producer (conn {})", frame.connection_id),
+            "ProduceRequest sent with acks=0 — broker crash between socket buffer and log write loses records silently.".into(),
+            frame,
+        );
     }
 
     fn update_produce_shape(
@@ -519,14 +550,15 @@ impl AntiPatternsFold {
     ) {
         let now = Instant::now();
         for e in errors {
+            let topic = self.topic_label(&e.topic);
             // MessageTooLargeRejected (#19): broker rejected the
             // produce because it exceeded `message.max.bytes`.
             if e.error_code == kerr::MESSAGE_TOO_LARGE {
                 self.upsert(
                     AntiPatternKind::MessageTooLargeRejected,
-                    format!("{}:{}", e.topic, e.partition),
+                    format!("{topic}:{}", e.partition),
                     Severity::Warn,
-                    format!("Message too large on {}:{}", e.topic, e.partition),
+                    format!("Message too large on {topic}:{}", e.partition),
                     "ProduceResponse partition error_code=10 (MESSAGE_TOO_LARGE) — producer's max.request.size cleared but broker's message.max.bytes (or topic-level max.message.bytes) rejected it. Align both sides.".into(),
                     frame,
                 );
@@ -546,9 +578,9 @@ impl AntiPatternsFold {
             let err_name = kerr::name(e.error_code);
             self.upsert(
                 AntiPatternKind::StaleLeaderProducing,
-                format!("{}:{}", e.topic, e.partition),
+                format!("{topic}:{}", e.partition),
                 Severity::Warn,
-                format!("Stale leader on {}:{}", e.topic, e.partition),
+                format!("Stale leader on {topic}:{}", e.partition),
                 format!("Produce returned {err_name}{leader_hint}"),
                 frame,
             );
@@ -642,6 +674,17 @@ impl AntiPatternsFold {
         protocols: &[String],
         now: Instant,
     ) {
+        // The answer names neither the group nor its protocol: remember
+        // what this connection is joining.
+        let cooperative = prefers_cooperative(protocols);
+        self.join_requests.insert(
+            frame.connection_id,
+            PendingJoin {
+                corr_id: frame.corr_id,
+                group_id: group_id.to_owned(),
+                cooperative,
+            },
+        );
         // Since JoinGroup v4 a new member joins twice: first without a member
         // id (the broker answers MEMBER_ID_REQUIRED), then with the id it got.
         // That second request completes the same join, so it isn't counted.
@@ -661,7 +704,9 @@ impl AntiPatternsFold {
         // the generic rebalance loop in that it specifically flags
         // the incremental-rebalance loop variant. Only when the member
         // prefers it: the Java default offers [range, cooperative-sticky]
-        // and the group settles on range.
+        // and the group settles on range. Counted per member: one
+        // membership change costs every member two joins by design
+        // (KIP-429: revoke, then assign in a follow-up rebalance).
         if !second_half
             && protocols
                 .first()
@@ -669,7 +714,7 @@ impl AntiPatternsFold {
         {
             let count = self
                 .cooperative_sticky_joins
-                .entry(group_id.to_owned())
+                .entry((frame.connection_id, group_id.to_owned()))
                 .or_default()
                 .push_and_count(now);
             if count >= self.config.cooperative_sticky_churn_threshold {
@@ -679,7 +724,8 @@ impl AntiPatternsFold {
                     Severity::Warn,
                     format!("Cooperative-sticky churn on '{group_id}'"),
                     format!(
-                        "{count} JoinGroup with cooperative-sticky in the rolling window — KAFKA-12896 leader-retrigger loop or unstable assignor.",
+                        "{count} JoinGroup preferring cooperative-sticky from the same member (conn {}) in the rolling window. One membership change costs every member two (KIP-429), so this can be two changes in a row: members starting or stopping one after another. If the membership did not change, the member rejoins on its own: KAFKA-12896 leader-retrigger loop or an unstable assignor.",
+                        frame.connection_id,
                     ),
                     frame,
                 );
@@ -691,7 +737,7 @@ impl AntiPatternsFold {
             self.check_classic_group_protocol(frame, group_id, protocol_type, first, false);
         }
         if !second_half {
-            self.on_join_group(frame, group_id, now);
+            self.on_join_group(frame, group_id, cooperative, now);
         }
     }
 
@@ -777,30 +823,166 @@ impl AntiPatternsFold {
         );
     }
 
-    pub(super) fn on_join_group(&mut self, frame: &ProtoFrame, group_id: &str, now: Instant) {
-        let (samples, observed) = {
-            let w = self.joins_per_group.entry(group_id.to_owned()).or_default();
-            (w.push_and_count(now), w.observed("JoinGroup"))
-        };
-        if u32::try_from(samples).unwrap_or(u32::MAX) >= self.config.rebalance_joins_in_window {
-            self.upsert(
-                AntiPatternKind::RebalanceLoop,
-                format!("group={group_id}"),
-                Severity::Warn,
-                format!("Rebalance loop on '{group_id}'"),
-                format!("{observed} — heartbeat / session timeout likely misconfigured"),
-                frame,
-            );
-        }
+    /// One join of one member. The window is per (connection, group): a
+    /// rebalance loop is the same member joining again and again, while
+    /// five members starting together are a single rebalance.
+    pub(super) fn on_join_group(
+        &mut self,
+        frame: &ProtoFrame,
+        group_id: &str,
+        cooperative: bool,
+        now: Instant,
+    ) {
+        self.joins_per_member
+            .entry((frame.connection_id, group_id.to_owned()))
+            .or_default()
+            .push(now);
+        self.check_rebalance_loop(frame, group_id, cooperative, now);
     }
 
-    /// A topic as people know it: Fetch v13+ only carries the topic id,
-    /// resolved through the names seen in Metadata responses.
-    pub(super) fn topic_label(&self, topic: &str) -> String {
-        self.topic_names
-            .get(topic)
-            .cloned()
-            .unwrap_or_else(|| topic.to_owned())
+    /// The answer to a `JoinGroup`. A successful one carries the
+    /// generation the group just reached; `MEMBER_ID_REQUIRED`,
+    /// `REBALANCE_IN_PROGRESS` and every other error reach none.
+    pub(super) fn on_join_group_response(
+        &mut self,
+        frame: &ProtoFrame,
+        error_code: i16,
+        generation_id: i32,
+        now: Instant,
+    ) {
+        self.on_auth_error_response(frame, "JoinGroup", error_code, now);
+        let answered = self
+            .join_requests
+            .get(&frame.connection_id)
+            .is_some_and(|pending| pending.corr_id == frame.corr_id);
+        if !answered {
+            return;
+        }
+        let Some(join) = self.join_requests.remove(&frame.connection_id) else {
+            return;
+        };
+        if error_code != 0 {
+            return;
+        }
+        self.generations_per_group
+            .entry(join.group_id.clone())
+            .or_default()
+            .record(generation_id, now);
+        self.check_rebalance_loop(frame, &join.group_id, join.cooperative, now);
+    }
+
+    /// Raise or refresh the rebalance-loop finding of a group. It takes
+    /// either count at the threshold inside the window: the generations
+    /// the group went through (rebalances, whoever joined and on whatever
+    /// connection), or the `JoinGroup` of the member this frame belongs
+    /// to (which also sees the joins that fail and move no generation).
+    /// The text gives what was counted first, then the causes that fit
+    /// it: the wire cannot tell a restart from a reconnection.
+    fn check_rebalance_loop(
+        &mut self,
+        frame: &ProtoFrame,
+        group_id: &str,
+        cooperative: bool,
+        now: Instant,
+    ) {
+        // A cooperative group pays two generations, and each member two
+        // joins, for one membership change (KIP-429: revoke, then assign):
+        // twice the count is the same number of changes.
+        let threshold = if cooperative {
+            self.config.rebalance_joins_in_window.saturating_mul(2)
+        } else {
+            self.config.rebalance_joins_in_window
+        };
+        let reached = |count: usize| u32::try_from(count).unwrap_or(u32::MAX) >= threshold;
+        // Joins still in the window: of this frame's member, and of the
+        // member that has the most (this one on a tie).
+        let mut own = 0;
+        let mut busiest: Option<(usize, bool, i32)> = None;
+        for ((conn, group), window) in &mut self.joins_per_member {
+            if group != group_id {
+                continue;
+            }
+            window.trim(now);
+            let is_own = *conn == frame.connection_id;
+            if is_own {
+                own = window.len();
+            }
+            let candidate = (window.len(), is_own, *conn);
+            if busiest.is_none_or(|best| candidate > best) {
+                busiest = Some(candidate);
+            }
+        }
+        let (generations, went_through) =
+            self.generations_per_group
+                .get_mut(group_id)
+                .map_or((0, String::new()), |window| {
+                    window.trim(now);
+                    (window.len(), window.observed())
+                });
+        let doubled = if cooperative {
+            " The group is cooperative: one membership change is two generations (KIP-429), so it takes twice the count."
+        } else {
+            ""
+        };
+        let (title, detail) = if reached(generations) {
+            // Every join and every new generation is part of the loop,
+            // whichever member this frame comes from.
+            let who = match busiest {
+                Some((joins, _, member)) if reached(joins) => format!(
+                    "The member on conn {member} sent {joins} JoinGroup on that one connection: it is removed and rejoins (heartbeat, session timeout, max.poll.interval.ms), or other members joining and leaving pull it into every rebalance.",
+                ),
+                _ => format!(
+                    "No connection sent {threshold} JoinGroup of its own: members rejoin on new connections. That is a consumer restarting in a loop, a consumer that lost its session and reconnects to its coordinator (heartbeat, session timeout, max.poll.interval.ms), or a rolling restart; the wire shows the same for the three.",
+                ),
+            };
+            (
+                format!("Rebalance loop on '{group_id}': {generations} generations"),
+                format!("{went_through}: the group rebalanced each time. {who}{doubled}"),
+            )
+        } else if reached(own) {
+            // Without the generations, only the member that loops is
+            // behind the finding: the others' joins do not refresh it.
+            let observed = self
+                .joins_per_member
+                .get(&(frame.connection_id, group_id.to_owned()))
+                .map(|window| window.observed("JoinGroup"))
+                .unwrap_or_default();
+            let seen = match generations {
+                0 => "no generation".to_owned(),
+                1 => "1 generation".to_owned(),
+                n => format!("{n} generations"),
+            };
+            (
+                format!("Rebalance loop on '{group_id}': one member keeps sending JoinGroup"),
+                format!(
+                    "{observed} from the same member (conn {}); {seen} of the group observed in that time. A member that sends JoinGroup more often than generations are observed has joins that fail, still wait for their answer, or were answered outside the capture.{doubled}",
+                    frame.connection_id,
+                ),
+            )
+        } else {
+            return;
+        };
+        self.upsert(
+            AntiPatternKind::RebalanceLoop,
+            format!("group={group_id}"),
+            Severity::Warn,
+            title,
+            detail,
+            frame,
+        );
+    }
+
+    /// A topic as people know it. Fetch and Produce v13+ and OffsetCommit
+    /// v10+ only carry the topic id (KIP-516), resolved through the names
+    /// seen in Metadata responses. An id no Metadata has named yet is
+    /// shown as the id, and noted so the correlator's table can be asked;
+    /// `name_topics` moves what was raised under it once the name comes.
+    pub(super) fn topic_label(&mut self, topic: &str) -> String {
+        if let Some(name) = self.topic_names.get(topic) {
+            return name.clone();
+        }
+        self.wait_for_topic_name(topic);
+        topic.to_owned()
     }
 
     /// `ListOffsets` by timestamp (-1 latest, -2 earliest) right after an
@@ -811,15 +993,38 @@ impl AntiPatternsFold {
         queries: &[ListOffsetsQuery],
     ) {
         for q in queries {
-            if let Some(p) = self
-                .pending_resets
-                .get_mut(&(frame.connection_id, q.partition))
-            {
-                if q.timestamp == -1 || q.timestamp == -2 {
-                    p.strategy = Some(q.timestamp);
-                }
+            if q.timestamp != -1 && q.timestamp != -2 {
+                continue;
+            }
+            let Some(key) = self.pending_reset_key(frame.connection_id, &q.topic, q.partition)
+            else {
+                continue;
+            };
+            if let Some(pending) = self.pending_resets.get_mut(&key) {
+                pending.strategy = Some(q.timestamp);
             }
         }
+    }
+
+    /// The pending reset a `ListOffsets` entry is about. `ListOffsets`
+    /// names its topic. The out-of-range fetch before it may have carried
+    /// an id no Metadata had named yet: then the only pending reset of
+    /// the connection on that partition number is taken.
+    fn pending_reset_key(
+        &self,
+        connection: i32,
+        topic: &str,
+        partition: i32,
+    ) -> Option<(i32, String, i32)> {
+        let named = (connection, topic.to_owned(), partition);
+        if self.pending_resets.contains_key(&named) {
+            return Some(named);
+        }
+        let mut under_id = self.pending_resets.keys().filter(|(conn, label, part)| {
+            *conn == connection && *part == partition && is_topic_id(label)
+        });
+        let only = under_id.next()?;
+        under_id.next().is_none().then(|| only.clone())
     }
 
     pub(super) fn on_list_offsets_response(
@@ -828,7 +1033,10 @@ impl AntiPatternsFold {
         answers: &[ListOffsetsAnswer],
     ) {
         for a in answers {
-            let key = (frame.connection_id, a.partition);
+            let Some(key) = self.pending_reset_key(frame.connection_id, &a.topic, a.partition)
+            else {
+                continue;
+            };
             let Some(strategy) = self.pending_resets.get(&key).and_then(|p| p.strategy) else {
                 continue;
             };
@@ -839,6 +1047,11 @@ impl AntiPatternsFold {
                 continue;
             }
             let scope = pending.scope;
+            // Repeats are a Warn whichever way the reset goes: a reset to
+            // earliest that follows them is the one not taking hold. They
+            // are this consumer's own: three consumers resetting once each
+            // have each reset once.
+            let repeated = pending.repeats >= self.config.offset_out_of_range_threshold;
             let (severity, title, detail) = if strategy == -1 {
                 (
                     Severity::Warn,
@@ -846,6 +1059,15 @@ impl AntiPatternsFold {
                     format!(
                         "OFFSET_OUT_OF_RANGE, then auto.offset.reset=latest (the default): the consumer jumped to offset {}, the log end. Records still in the log that this group had not read are skipped. Use earliest, or none to fail and decide.",
                         a.offset,
+                    ),
+                )
+            } else if repeated {
+                (
+                    Severity::Warn,
+                    format!("Offset reset to earliest on {scope}"),
+                    format!(
+                        "{} OFFSET_OUT_OF_RANGE for this consumer on the partition in the rolling window, then auto.offset.reset=earliest again: it restarts at offset {}, the log start, and the reset is not taking hold.",
+                        pending.repeats, a.offset,
                     ),
                 )
             } else {
@@ -874,8 +1096,11 @@ impl AntiPatternsFold {
     /// stream (`POLL_STALL_MIN_FETCHES`), a gap ≥ `POLL_STALL_GAP` before
     /// the *next* fetch means the consumer stopped polling — the trivago
     /// slow-processing shape that breaches `max.poll.interval.ms` and
-    /// triggers an eviction + rebalance. Fires on the resuming fetch so
-    /// the evidence frame is the one that broke the silence.
+    /// triggers an eviction + rebalance. The gap counts beyond the
+    /// `max_wait_ms` of the earlier fetch: on an idle topic the broker
+    /// holds it that long, and the next request cannot come sooner.
+    /// Fires on the resuming fetch so the evidence frame is the one that
+    /// broke the silence.
     pub(super) fn on_fetch_request(
         &mut self,
         frame: &ProtoFrame,
@@ -890,26 +1115,29 @@ impl AntiPatternsFold {
         }
         let min_fetches = self.config.poll_stall_min_fetches;
         let stall_gap = self.config.poll_stall_gap();
-        let (prior_count, gap) = {
+        let (prior_count, gap, long_poll) = {
             let state = self.fetch_poll.entry(frame.connection_id).or_default();
             let gap = state.last.map(|last| now.duration_since(last));
             let prior = state.count;
+            let long_poll = state.last_max_wait;
             state.last = Some(now);
+            state.last_max_wait = Duration::from_millis(u64::try_from(max_wait_ms).unwrap_or(0));
             state.count = state.count.saturating_add(1);
-            (prior, gap)
+            (prior, gap, long_poll)
         };
         if prior_count >= min_fetches {
             if let Some(gap) = gap {
-                if gap >= stall_gap {
+                if gap.saturating_sub(long_poll) >= stall_gap {
                     self.upsert(
                         AntiPatternKind::SlowConsumerPollStall,
                         format!("conn={}", frame.connection_id),
                         Severity::Warn,
                         format!("Slow consumer poll stall (conn {})", frame.connection_id),
                         format!(
-                            "Fetch stream went silent for {:.1}s then resumed on conn {} — the consumer stopped calling poll() between fetches. If the gap exceeds max.poll.interval.ms the broker evicts the member and the group rebalances (lag, duplicate processing). The wire shows the stall; the cause is usually slow / blocking record processing, not the broker.",
+                            "Fetch stream went silent for {:.1}s then resumed on conn {}, with max_wait_ms={} on the earlier Fetch — the consumer stopped calling poll() between fetches. If the gap exceeds max.poll.interval.ms the broker evicts the member and the group rebalances (lag, duplicate processing). The wire shows the stall; the cause is usually slow / blocking record processing, not the broker.",
                             gap.as_secs_f64(),
                             frame.connection_id,
+                            long_poll.as_millis(),
                         ),
                         frame,
                     );
@@ -938,19 +1166,32 @@ impl AntiPatternsFold {
                     // on_list_offsets_*). Repeats mean the reset isn't working.
                     let topic = self.topic_label(&e.topic);
                     let scope = format!("{topic}:{}", e.partition);
+                    // This consumer's own repeats: what its reset is
+                    // judged on.
+                    let own = self
+                        .oor_per_partition
+                        .entry((frame.connection_id, topic.clone(), e.partition))
+                        .or_default()
+                        .push_and_count(now);
+                    // The row is the partition's: every consumer's errors
+                    // still in the window.
+                    let count: usize = self
+                        .oor_per_partition
+                        .iter_mut()
+                        .filter(|((_, t, p), _)| *t == topic && *p == e.partition)
+                        .map(|(_, window)| {
+                            window.trim(now);
+                            window.len()
+                        })
+                        .sum();
                     self.pending_resets.insert(
-                        (frame.connection_id, e.partition),
+                        (frame.connection_id, topic.clone(), e.partition),
                         PendingOffsetReset {
                             scope: scope.clone(),
                             strategy: None,
+                            repeats: own,
                         },
                     );
-                    let key = (topic.clone(), e.partition);
-                    let count = self
-                        .oor_per_partition
-                        .entry(key)
-                        .or_default()
-                        .push_and_count(now);
                     let (severity, detail) = if count >= self.config.offset_out_of_range_threshold {
                         (Severity::Warn, format!(
                             "{count} FetchResponse partition errors OFFSET_OUT_OF_RANGE in the rolling window: the consumer keeps fetching outside the log and the reset is not taking hold.",
@@ -1034,10 +1275,15 @@ impl AntiPatternsFold {
             }
             let avg_size = shape.total_response_bytes as f64 / f64::from(shape.samples.max(1));
             let span = match (shape.instants.front(), shape.instants.back()) {
-                (Some(a), Some(b)) => b.duration_since(*a).as_secs_f64().max(1.0),
-                _ => 1.0,
+                (Some(a), Some(b)) => b.duration_since(*a).as_secs_f64(),
+                _ => 0.0,
             };
-            let rate = shape.instants.len() as f64 / span;
+            // The span is floored at one second so a burst can't divide by
+            // zero, except once the queue is full: it has dropped older
+            // samples by then, and 10 000 answers left over 0.48 s are
+            // 21 000 Fetch/s, not 10 000.
+            let full = shape.instants.len() >= RATE_QUEUE_CAP && span > 0.0;
+            let rate = shape.instants.len() as f64 / if full { span } else { span.max(1.0) };
             (
                 shape.samples,
                 avg_size,
@@ -1257,14 +1503,15 @@ impl AntiPatternsFold {
             .cloned()
             .unwrap_or_else(|| "?".into());
         for e in errors {
+            let topic = self.topic_label(&e.topic);
             match e.error_code {
                 kerr::REBALANCE_IN_PROGRESS => self.upsert(
                     AntiPatternKind::CommitDuringRebalance,
-                    format!("group={group_id}|{}:{}", e.topic, e.partition),
+                    format!("group={group_id}|{topic}:{}", e.partition),
                     Severity::Warn,
                     format!(
-                        "Commit during rebalance — group '{group_id}' on {}:{}",
-                        e.topic, e.partition
+                        "Commit during rebalance — group '{group_id}' on {topic}:{}",
+                        e.partition
                     ),
                     "OffsetCommitResponse partition error_code=27 (REBALANCE_IN_PROGRESS) — commit dropped. Consumer can re-process the records after the rebalance settles (at-least-once duplicate window).".into(),
                     frame,
@@ -1281,10 +1528,13 @@ impl AntiPatternsFold {
         keys: &[String],
         now: Instant,
     ) {
+        // Counted per (connection, key): every member of a group looks
+        // its coordinator up once when it starts, so a per-key count
+        // would fire on any group of four members.
         for key in keys {
             let count = self
                 .coordinator_requests
-                .entry(key.clone())
+                .entry((frame.connection_id, key.clone()))
                 .or_default()
                 .push_and_count(now);
             if count >= self.config.coordinator_churn_threshold {
@@ -1294,7 +1544,8 @@ impl AntiPatternsFold {
                     Severity::Warn,
                     format!("Coordinator churn for '{key}'"),
                     format!(
-                        "{count} FindCoordinatorRequest for the same key in the rolling window — coordinator unstable, broker GC pause, or client churning connections.",
+                        "{count} FindCoordinatorRequest for the same key on conn {} in the rolling window — the same client keeps asking where its coordinator is: coordinator unstable or broker GC pause.",
+                        frame.connection_id,
                     ),
                     frame,
                 );
@@ -1437,4 +1688,13 @@ impl AntiPatternsFold {
             .or_default();
         st.saw_api_versions = true;
     }
+}
+
+/// Whether the member's first choice is an assignor that rebalances
+/// cooperatively (KIP-429): `cooperative-sticky`, and Kafka Streams'
+/// `stream`, cooperative by default since 2.4.
+fn prefers_cooperative(protocols: &[String]) -> bool {
+    protocols.first().is_some_and(|first| {
+        first.eq_ignore_ascii_case("cooperative-sticky") || first.eq_ignore_ascii_case("stream")
+    })
 }
