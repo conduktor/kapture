@@ -6,6 +6,18 @@ log if you want every commit.
 
 ## [Unreleased]
 
+## [0.6.0] — 2026-12-02 — Stricter upstream TLS, fetch busy loops, complete Fetch records
+
+- **"Skip hostname verification" no longer accepts any certificate.** The
+  option waived the whole check, not only the name, so a broker presenting
+  any certificate was trusted. It now needs a CA file and still validates
+  the chain against it. A certificate identical to one in that file is
+  accepted, which covers self-signed brokers. A connection with the option
+  and no CA file is refused, with the reason.
+- **The JVM agent only sends to a socket its own user owns.** It used to
+  write the bytes it tapped to whatever listened on `/tmp/kapture-tap.sock`.
+  A JVM that runs as another user than Kapture (root in a container, a
+  service account) now needs `-Dkapture.tap.socket.owner=<uid>`.
 - **Expert names a fetch busy loop.** When a consumer's Fetch requests carry
   `min_bytes=0` or `max_wait_ms=0` (`fetch.min.bytes=0`,
   `fetch.max.wait.ms=0`), the broker answers at once even with nothing to
@@ -15,6 +27,45 @@ log if you want every commit.
   same on `fetch.wait.max.ms=0`. "Tight fetch polling" now says which setting
   does it and is a warning in that case; without a zero setting it stays a
   note.
+- **More credentials stay out of the inspector and MCP.** SASL tokens sent
+  in the framing that predates KIP-152 (raw tokens after `SaslHandshake` v0)
+  are redacted like the `SaslAuthenticate` ones. Over MCP, delegation token
+  HMACs and the salts and salted passwords of `AlterUserScramCredentials`
+  are replaced by a placeholder, and a frame whose API Kapture cannot
+  identify returns nothing. `secrets.json` and the MCP token are created
+  with mode 0600 instead of being restricted after the write; the config
+  directory is 0700.
+- **Complete record batches are kept when the last one is cut.** A broker
+  can end a partition's Fetch data in the middle of a batch when it reaches
+  the byte limit. Kapture decoded the partition's batches together, so the
+  cut batch made it drop the complete ones before it, and records the
+  consumer received were missing from Messages. Batches are now decoded one
+  at a time; an unreadable one is skipped and counted.
+- **Requests sent during a broker outage are delivered when it comes back.**
+  While the upstream was unreachable, the proxy showed the client's requests
+  in Protocol but never forwarded them, and the client waited for responses
+  that could not come. The proxy now holds them (up to 16 frames or 64 KiB),
+  retries the upstream every 500 ms and forwards them in order once
+  connected. Past that limit it disconnects the client.
+- **Rebalance loop counts one member or the group's generations.** Every
+  `JoinGroup` of a group counted towards the threshold, so five consumers
+  starting together were a rebalance loop. The finding now needs 5 joins
+  from the same member or 5 distinct generations of the group in the
+  window, and twice that for cooperative and Kafka Streams assignors, which
+  rebalance in two rounds.
+- **A long poll is no longer a poll stall.** The gap is measured beyond the
+  `fetch.max.wait.ms` of the consumer's previous Fetch. With the 10 s
+  default, a consumer long-polling an idle topic for 30 s was flagged as
+  stalled.
+- **Topic names instead of ids for Produce and OffsetCommit.** Produce v13+
+  and OffsetCommit v10 identify topics by id, like Fetch v13+. They resolve
+  to topic names, and so do the findings raised on them.
+- **Share consumers stay on the proxy.** `ShareFetch` and `ShareAcknowledge`
+  responses carry broker endpoints (KIP-932); the proxy rewrites them to its
+  own, as it does for Metadata.
+- **A record is listed once in Messages.** After a connect, a filter change
+  or Resume, a record could show twice when it came both in the list refresh
+  and as a live event.
 
 ## [0.5.3] — 2026-10-31 — Record timestamps, DescribeQuorum
 
