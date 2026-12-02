@@ -13,7 +13,7 @@
     <maven.compiler.release>21</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <kafka.version>4.4.0</kafka.version>
-    <slf4j.version>1.7.36</slf4j.version>
+    <slf4j.version>2.0.20</slf4j.version>
   </properties>
 
   <dependencies>
@@ -21,6 +21,15 @@
       <groupId>org.apache.kafka</groupId>
       <artifactId>kafka-clients</artifactId>
       <version>${kafka.version}</version>
+    </dependency>
+    <!-- Declared on purpose: kafka-clients depends on slf4j-api 1.7 and
+         Maven would keep that one. slf4j-simple 2.x only binds to
+         slf4j-api 2.x; on the 1.7 API every log line is dropped (NOP
+         logger). Both artifacts share slf4j.version so they move together. -->
+    <dependency>
+      <groupId>org.slf4j</groupId>
+      <artifactId>slf4j-api</artifactId>
+      <version>${slf4j.version}</version>
     </dependency>
     <dependency>
       <groupId>org.slf4j</groupId>
