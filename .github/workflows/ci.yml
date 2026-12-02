@@ -276,13 +276,20 @@ jobs:
         run: docker compose logs --tail=300
 
   jvm-tap-e2e:
-    name: JVM tap end-to-end (Java ${{ matrix.java }})
+    name: JVM tap end-to-end (Java ${{ matrix.java }}, kafka-clients ${{ matrix.kafka-clients }})
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
         java: ["17", "21", "25"]
+        # The agent runs inside the application's JVM, against whichever
+        # kafka-clients that application ships, and hooks the client's
+        # transport classes by name. "pom" is the version declared in the
+        # test client's pom.xml, which Dependabot keeps on the latest
+        # release. 3.9.2 is pinned here so that a 3.x client stays
+        # exercised now that the pom is on 4.x.
+        kafka-clients: ["pom", "3.9.2"]
     # Runs in its own job because the `ssl` profile's broker binds
     # 39093 — the same port `mb` profile broker-2 uses in the
     # anti-patterns job. Mutually exclusive on port; trivially
@@ -325,7 +332,31 @@ jobs:
         run: mvn -B -q -f agents/jvm-tap/pom.xml package
 
       - name: Build the JVM test client
-        run: mvn -B -q -DskipTests -f src-tauri/tests/fixtures/jvm-test-client/pom.xml package
+        env:
+          KAFKA_CLIENTS: ${{ matrix.kafka-clients }}
+        run: |
+          if [ "$KAFKA_CLIENTS" = "pom" ]; then
+            mvn -B -q -DskipTests -f src-tauri/tests/fixtures/jvm-test-client/pom.xml package
+          else
+            mvn -B -q -DskipTests -Dkafka.version="$KAFKA_CLIENTS" \
+              -f src-tauri/tests/fixtures/jvm-test-client/pom.xml package
+          fi
+
+      - name: Show the kafka-clients version bundled in the test client
+        # The e2e runs this shaded jar with `java -jar`, so the version
+        # file inside it names the client that really runs. A leg that
+        # asks for one version and bundles another must not pass.
+        env:
+          KAFKA_CLIENTS: ${{ matrix.kafka-clients }}
+        run: |
+          bundled="$(unzip -p src-tauri/tests/fixtures/jvm-test-client/target/jvm-tap-app.jar \
+            kafka/kafka-version.properties | tr -d '\r' | sed -n 's/^version=//p')"
+          echo "kafka-clients bundled in jvm-tap-app.jar: ${bundled:-none}"
+          test -n "$bundled"
+          if [ "$KAFKA_CLIENTS" != "pom" ] && [ "$bundled" != "$KAFKA_CLIENTS" ]; then
+            echo "expected kafka-clients $KAFKA_CLIENTS" >&2
+            exit 1
+          fi
 
       - name: Bring up SSL + plaintext Kafka brokers
         run: |
