@@ -44,6 +44,13 @@ export interface FakeBackend {
     n: number,
     patch?: (m: KafkaMessageDetail, i: number) => void,
   ) => Promise<KafkaMessageDetail[]>;
+  /**
+   * Append messages to the ring only; `emit` sends their batch later.
+   * The real backend works in that order: a record enters the ring, and
+   * its event leaves with a batcher that flushes every 50 ms. A
+   * `snapshot` taken in between already holds the record.
+   */
+  stageMessages: (n: number) => { messages: KafkaMessageDetail[]; emit: () => Promise<void> };
   emitStats: (patch?: Partial<CaptureStats>) => Promise<void>;
   count: (cmd: string) => number;
 }
@@ -91,6 +98,48 @@ function ts(seq: number): string {
 export function installFakeBackend(): FakeBackend {
   let frameSeq = 0;
   let messageSeq = 0;
+
+  function addToRing(
+    n: number,
+    patch?: (m: KafkaMessageDetail, i: number) => void,
+  ): KafkaMessageDetail[] {
+    const added: KafkaMessageDetail[] = [];
+    for (let i = 0; i < n; i += 1) {
+      const seq = messageSeq;
+      messageSeq += 1;
+      const m: KafkaMessageDetail = {
+        id: `m-${String(seq)}`,
+        timestamp: ts(seq),
+        topic: seq % 2 === 0 ? "orders" : "payments",
+        topicId: null,
+        partition: seq % 3,
+        offset: 1000 + seq,
+        key: `key-${String(seq)}`,
+        schemaName: null,
+        schemaId: null,
+        schemaGuid: null,
+        schemaKind: null,
+        sizeBytes: 64,
+        keySize: 8,
+        valueSize: 56,
+        headers: [{ key: "tenant", value: "acme" }],
+        payload: {
+          kind: "object",
+          fields: [
+            { name: "amount", value: { kind: "primitive", type: "number", value: String(seq) } },
+            { name: "currency", value: { kind: "primitive", type: "string", value: "EUR" } },
+          ],
+        },
+        rawHex: "7b 22 61 6d 6f 75 6e 74 22 3a 31 7d 0a 00 01 02 03 04 05 06",
+        fetch: null,
+        connectionId: 1,
+      };
+      patch?.(m, i);
+      backend.messages.push(m);
+      added.push(m);
+    }
+    return added;
+  }
 
   const backend: FakeBackend = {
     calls: [],
@@ -174,43 +223,16 @@ export function installFakeBackend(): FakeBackend {
       return added;
     },
     async pushMessages(n, patch) {
-      const added: KafkaMessageDetail[] = [];
-      for (let i = 0; i < n; i += 1) {
-        const seq = messageSeq;
-        messageSeq += 1;
-        const m: KafkaMessageDetail = {
-          id: `m-${String(seq)}`,
-          timestamp: ts(seq),
-          topic: seq % 2 === 0 ? "orders" : "payments",
-          topicId: null,
-          partition: seq % 3,
-          offset: 1000 + seq,
-          key: `key-${String(seq)}`,
-          schemaName: null,
-          schemaId: null,
-          schemaGuid: null,
-          schemaKind: null,
-          sizeBytes: 64,
-          keySize: 8,
-          valueSize: 56,
-          headers: [{ key: "tenant", value: "acme" }],
-          payload: {
-            kind: "object",
-            fields: [
-              { name: "amount", value: { kind: "primitive", type: "number", value: String(seq) } },
-              { name: "currency", value: { kind: "primitive", type: "string", value: "EUR" } },
-            ],
-          },
-          rawHex: "7b 22 61 6d 6f 75 6e 74 22 3a 31 7d 0a 00 01 02 03 04 05 06",
-          fetch: null,
-          connectionId: 1,
-        };
-        patch?.(m, i);
-        backend.messages.push(m);
-        added.push(m);
-      }
+      const added = addToRing(n, patch);
       await emit("kapture:messages", added.map(toMessageSummary));
       return added;
+    },
+    stageMessages(n) {
+      const added = addToRing(n);
+      return {
+        messages: added,
+        emit: () => emit("kapture:messages", added.map(toMessageSummary)),
+      };
     },
     async emitStats(patch) {
       await emit("kapture:stats", {

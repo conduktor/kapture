@@ -120,6 +120,7 @@ function App(): JSX.Element {
           try {
             const snap = await invoke<KafkaMessage[]>("snapshot");
             messagesRef.current = snap.slice(-UI_MAX_MESSAGES);
+            snapshotIdsRef.current = new Set(snap.map((m) => m.id));
             setMessages(messagesRef.current);
           } catch (err) {
             console.warn("resume snapshot failed", err);
@@ -245,6 +246,14 @@ function App(): JSX.Element {
   const [protoListView] = useState(createListViewMemory);
   const panesRef = useRef<HTMLDivElement | null>(null);
   const messagesRef = useRef<KafkaMessage[]>([]);
+  // Ids of the last snapshot applied to the list. A record reaches the
+  // list twice over: in a snapshot of the ring, and in its own
+  // `kapture:messages` event. It enters the ring before that event is
+  // emitted (the backend batcher flushes every 50 ms), and a received
+  // event then waits for an animation frame, so a snapshot can already
+  // hold a record whose live copy is still on its way. The frame flush
+  // drops those copies; appending them listed the record twice.
+  const snapshotIdsRef = useRef<ReadonlySet<string>>(new Set());
   // Monotonic generation. Each filter change bumps it; only the latest
   // generation is allowed to commit set_filter / snapshot results, so a
   // slow backend round-trip from a stale filter can't overwrite the UI.
@@ -275,7 +284,11 @@ function App(): JSX.Element {
       if (cancelled || pending.length === 0) {
         return;
       }
-      const drained = pending.splice(0, pending.length);
+      const snapshotIds = snapshotIdsRef.current;
+      const drained = pending.splice(0, pending.length).filter((m) => !snapshotIds.has(m.id));
+      if (drained.length === 0) {
+        return;
+      }
       const next = messagesRef.current.concat(drained);
       if (next.length > UI_MAX_MESSAGES) {
         next.splice(0, next.length - UI_MAX_MESSAGES);
@@ -508,6 +521,7 @@ function App(): JSX.Element {
           const extras = arrivedDuring.filter((m) => !seen.has(m.id));
           const merged = snap.concat(extras).slice(-UI_MAX_MESSAGES);
           messagesRef.current = merged;
+          snapshotIdsRef.current = seen;
           setMessages(merged);
           listFilterRef.current = filter;
         } catch (err) {

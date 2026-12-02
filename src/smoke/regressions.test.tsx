@@ -5,7 +5,7 @@
  * was red before its fix.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 import App from "../App";
@@ -684,5 +684,103 @@ describe("a request that hit an unreachable upstream", () => {
     const now = rowsIn("Protocol frames")[2];
     expect(now?.className).not.toContain("msglist__row--error");
     expect(directionCell(now)?.getAttribute("title")).toBe(`forwarded late — ${REFUSED}`);
+  });
+});
+
+// A record reaches the list twice over: in a `snapshot` of the ring, and
+// in its own `kapture:messages` event. The two overlap whenever a snapshot
+// is taken while the event is still on its way, and the list must hold the
+// record once. The first test is the interleaving that made the smoke
+// test read 501 rows for 500 messages on a slow CI runner.
+describe("a record that is in a snapshot and in a live batch is listed once", () => {
+  /** Lets every animation frame already requested run, and React render the result. */
+  const nextFrame = (): Promise<void> =>
+    act(
+      () =>
+        new Promise<void>((resolve) => {
+          window.requestAnimationFrame(() => {
+            resolve();
+          });
+        }),
+    );
+
+  it("when its batch is still waiting for a frame as the snapshot lands", async () => {
+    const user = userEvent.setup();
+    // Hold the filter sync that runs 250 ms after the capture connects,
+    // as a busy machine would, until the last live batch is queued.
+    const filterSync = deferred(null);
+    env.backend.override.set_filter = () => filterSync.promise;
+    render(<App />);
+    await connectProxy(user);
+    await env.backend.pushMessages(499);
+    await waitFor(() => {
+      expect(tabLabel(/Messages/)).toBe("Messages (499)");
+    });
+    await waitFor(() => {
+      expect(env.backend.count("set_filter")).toBeGreaterThan(0);
+    });
+
+    await env.backend.pushMessages(1); // in the ring, and queued for the next frame
+    filterSync.release(); // the snapshot (500 records) is applied before that frame
+    await waitFor(() => {
+      expect(env.backend.count("snapshot")).toBeGreaterThan(0);
+    });
+    await nextFrame();
+
+    expect(setSize("Captured messages")).toBe(500);
+    expect(maxPos("Captured messages")).toBe(500);
+  });
+
+  it("when its event leaves the backend after the snapshot was applied", async () => {
+    const user = userEvent.setup();
+    const filterSync = deferred(null);
+    env.backend.override.set_filter = () => filterSync.promise;
+    render(<App />);
+    await connectProxy(user);
+    await env.backend.pushMessages(10);
+    await waitFor(() => {
+      expect(env.backend.count("set_filter")).toBeGreaterThan(0);
+    });
+
+    // In the ring, event not emitted yet: the backend batcher's 50 ms window.
+    const late = env.backend.stageMessages(1);
+    filterSync.release();
+    await waitFor(() => {
+      expect(setSize("Captured messages")).toBe(11); // the snapshot holds it
+    });
+
+    await late.emit();
+    await nextFrame();
+
+    expect(tabLabel(/Messages/)).toBe("Messages (11)");
+    const keys = rowsIn("Captured messages").map(
+      (r) => r.querySelector(".msglist__col--key")?.textContent,
+    );
+    expect(keys.filter((k) => k === "key-10")).toHaveLength(1);
+  });
+
+  it("when Resume UI re-syncs from a snapshot", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await connectProxy(user);
+    await env.backend.pushMessages(10);
+    await waitFor(() => {
+      expect(env.backend.count("snapshot")).toBeGreaterThan(0); // connect-time sync is done
+    });
+    await user.click(screen.getByRole("button", { name: "Pause UI" }));
+    const late = env.backend.stageMessages(1);
+    const snapshotsBeforeResume = env.backend.count("snapshot");
+    await user.click(screen.getByRole("button", { name: "Resume UI" }));
+    await waitFor(() => {
+      expect(env.backend.count("snapshot")).toBeGreaterThan(snapshotsBeforeResume);
+    });
+    await waitFor(() => {
+      expect(setSize("Captured messages")).toBe(11);
+    });
+
+    await late.emit();
+    await nextFrame();
+
+    expect(tabLabel(/Messages/)).toBe("Messages (11)");
   });
 });
